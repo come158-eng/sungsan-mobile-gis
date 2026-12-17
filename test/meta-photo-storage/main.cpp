@@ -1,4 +1,5 @@
 #include <QtCore>
+#include "../../src/core/utils/managedphotostore.h"
 #include <filesystem>
 #include <stdexcept>
 #include <limits>
@@ -19,7 +20,6 @@ class FileUtils {
   public:
     static bool isWithinProjectDirectory(const QString &);
     static bool replaceFileSafely(const QString &, const QString &);
-    static QVariantMap storeCameraPhoto(const QString &, const QString &);
 };
 #include "production-fileutils.inc"
 
@@ -77,11 +77,11 @@ int main(int argc, char **argv) {
     const QString destination = project + QString::fromUtf8("/images/현장객체/5555 (1).jpg");
     const QByteArray first(128000, 'A');
     write(source, first);
-    auto result = FileUtils::storeCameraPhoto(QUrl::fromLocalFile(source).toString(QUrl::FullyEncoded),
-                                             QUrl::fromLocalFile(destination).toString(QUrl::FullyEncoded));
+    auto result = storeProjectPhoto(QUrl::fromLocalFile(source).toString(QUrl::FullyEncoded),
+                                             QUrl::fromLocalFile(destination).toString(QUrl::FullyEncoded), ManagedPhotoStore::WriteMode::Replace);
     require(result.value("ok").toBool(), "file URL / Korean filename save failed");
     require(read(destination) == first && !QFile::exists(source), "saved bytes or temporary cleanup wrong");
-    result = FileUtils::storeCameraPhoto(source, destination);
+    result = storeProjectPhoto(source, destination, ManagedPhotoStore::WriteMode::Replace);
     require(!result.value("ok").toBool() && !result.value("error").toString().isEmpty(), "missing capture not diagnosed");
     require(read(destination) == first, "failed retake changed previous photo");
     require(FileUtils::replaceFileSafely(destination, destination), "same-path image removed");
@@ -90,9 +90,9 @@ int main(int argc, char **argv) {
     require(read(destination) == "new-photo", "retake bytes wrong");
     write(source, "protected-capture");
     const QString outside = temp.path() + "/project-other.jpg";
-    require(!FileUtils::storeCameraPhoto(source, outside).value("ok").toBool(), "outside project accepted");
+    require(!storeProjectPhoto(source, outside, ManagedPhotoStore::WriteMode::NewAttachment).value("ok").toBool(), "outside project accepted");
     require(QFile::exists(source) && !QFile::exists(outside), "failed copy changed capture or outside file");
-    require(!FileUtils::storeCameraPhoto(source, project + "/../escape.jpg").value("ok").toBool(), "parent escape accepted");
+    require(!storeProjectPhoto(source, project + "/../escape.jpg", ManagedPhotoStore::WriteMode::NewAttachment).value("ok").toBool(), "parent escape accepted");
     TestLayer layer;
     FeatureModel model;
     model.mLayer = &layer;
@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
     const QString outsideDir = temp.path() + "/outside";
     QDir().mkpath(outsideDir);
     std::filesystem::create_directory_symlink(outsideDir.toStdString(), (project + "/linked").toStdString());
-    require(!FileUtils::storeCameraPhoto(source, project + "/linked/photo.jpg").value("ok").toBool(), "linked outside folder accepted");
+    require(!storeProjectPhoto(source, project + "/linked/photo.jpg", ManagedPhotoStore::WriteMode::NewAttachment).value("ok").toBool(), "linked outside folder accepted");
 #endif
     qInfo("PASS: actual photo storage and timestamp functions, URLs, safe retake, project boundary, unsaved/new capture times and existing-time preservation");
     return 0;

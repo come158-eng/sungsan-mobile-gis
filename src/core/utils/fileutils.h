@@ -106,8 +106,17 @@ class QFIELD_CORE_EXPORT FileUtils : public QObject
      */
     Q_INVOKABLE static bool replaceFileSafely( const QString &sourceFilePath, const QString &destinationFilePath );
 
-    //! Atomically saves a camera image and reports a specific failure reason.
-    Q_INVOKABLE static QVariantMap storeCameraPhoto( const QString &sourceFilePath, const QString &destinationFilePath );
+    //! Resolve a file or relative widget root against its supplied local directory.
+    Q_INVOKABLE static QString resolveAttachmentPath( const QString &base, const QString &path );
+
+    //! For legacy field photographs, prefer the widget's existing file, then an existing project-local images/ file.
+    Q_INVOKABLE static QString resolveManagedPhotoPath( const QString &widgetRoot, const QString &projectHome, const QString &value );
+
+    //! Reserve a private cache location for an in-progress field photograph.
+    Q_INVOKABLE static QString fieldCameraCapturePath();
+
+    //! Create a new immutable attachment and return its project-relative path.
+    Q_INVOKABLE static QVariantMap storeCapturedPhoto( const QString &sourceFilePath, const QString &baseDirectory, const QString &relativeName );
 
     /**
     * Gets detailed information about a file including MD5 hash and metadata.
@@ -146,7 +155,7 @@ class QFIELD_CORE_EXPORT FileUtils : public QObject
      *
      * The image pixels are auto-oriented before the board is added and existing
      * EXIF metadata is restored, except for the now-obsolete orientation tag.
-     * This is used by Meta Engineering field photos so printed and gallery copies remain
+     * This is used by Sungsan field photos so printed and gallery copies remain
      * identifiable without obscuring the photographed scene.
      */
     Q_INVOKABLE static bool addImageNameBoard( const QString &imagePath, const QString &photoName );

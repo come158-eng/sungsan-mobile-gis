@@ -1,10 +1,12 @@
 /***************************************************************************
   sungsansurveybridge.cpp
   -----------------------
-  LandStar/CAD point exchange for Meta Engineering GIS.
+  LandStar/CAD point exchange for Sungsan Mobile GIS.
  ***************************************************************************/
 
 #include "sungsansurveybridge.h"
+#include "featuremodel.h"
+#include "utils/landstarpointfile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +15,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -33,9 +36,9 @@
 #include <qgscoordinatereferencesystem.h>
 #include <qgscoordinatetransform.h>
 #include <qgscoordinatetransformcontext.h>
-#include <qgsdefaultvalue.h>
 #include <qgsabstractgeometry.h>
 #include <qgseditformconfig.h>
+#include <qgsdefaultvalue.h>
 #include <qgsexception.h>
 #include <qgseditorwidgetsetup.h>
 #include <qgsexpression.h>
@@ -50,26 +53,56 @@
 #include <qgsvectorlayer.h>
 #include <qgsvertexid.h>
 #include <qgswkbtypes.h>
+#include <qgsxmlutils.h>
 
 namespace
 {
-  constexpr qint64 MAX_POINT_FILE_BYTES = 25LL * 1024LL * 1024LL;
-  constexpr int MAX_POINT_ROWS = 200000;
+  using LandStarPointFile::normalized;
 
-  struct PointRecord
+  // Older Android releases stored some values as "images/..." even when the
+  // field was configured to store filenames relative to photos/<category>.
+  // The PC wrapper evaluates this expression for each feature it displays.
+  void configureManagedPhotoRoot( QVariantMap &options, const QString &field )
   {
-    QString name;
-    QString code;
-    QString fixStatus;
-    QString surveyedAt;
-    double northing = 0.0;
-    double easting = 0.0;
-    double elevation = 0.0;
-    bool elevationValid = false;
-    double horizontalAccuracy = 0.0;
-    bool horizontalAccuracyValid = false;
-  };
+    const QString root = options.value( QStringLiteral( "DefaultRoot" ) ).toString();
+    if ( root.isEmpty() || !QDir::isRelativePath( root ) || root.contains( QLatin1Char( ':' ) )
+         || !options.value( QStringLiteral( "StorageType" ) ).toString().isEmpty() )
+      return;
 
+    const QString stableRoot = QStringLiteral( "@project_home || '/' || " ) + QgsExpression::quotedString( root );
+    const QString mixedRoot = QStringLiteral(
+      "with_variable('field_gis_root', %1, with_variable('field_gis_photo', %2, "
+      "CASE WHEN left(@field_gis_photo, 7) = 'images/' "
+      "AND strpos(@field_gis_photo, char(92)) = 0 AND strpos(@field_gis_photo, ':') = 0 "
+      "AND strpos(@field_gis_photo, '//') = 0 AND strpos('/' || @field_gis_photo || '/', '/../') = 0 "
+      "AND strpos('/' || @field_gis_photo || '/', '/./') = 0 "
+      "AND NOT is_file(@field_gis_root || '/' || @field_gis_photo) "
+      "AND is_file(@project_home || '/' || @field_gis_photo) "
+      "THEN @project_home ELSE @field_gis_root END))" ).arg( stableRoot, QgsExpression::quotedColumnRef( field ) );
+    const QString modeKey = QStringLiteral( "FieldGisPhotoRootMode" );
+    const QString expressionKey = QStringLiteral( "FieldGisPhotoRootExpression" );
+    QVariantMap collection = options.value( QStringLiteral( "PropertyCollection" ) ).toMap();
+    QVariantMap properties = collection.value( QStringLiteral( "properties" ) ).toMap();
+    const QString key = QStringLiteral( "propertyRootPath" );
+    const QVariantMap binding = properties.value( key ).toMap();
+    const QString expression = binding.value( QStringLiteral( "expression" ) ).toString();
+    const bool managed = binding.value( QStringLiteral( "active" ) ).toBool() && binding.value( QStringLiteral( "type" ) ).toInt() == 3
+                         && ( expression == stableRoot || expression == mixedRoot
+                              || ( options.value( modeKey ).toString() == QStringLiteral( "legacyImagesV1" )
+                                   && !expression.isEmpty() && options.value( expressionKey ).toString() == expression ) );
+    if ( !binding.isEmpty() && !managed )
+      return;
+
+    properties.insert( key, QVariantMap{ { QStringLiteral( "active" ), true }, { QStringLiteral( "type" ), 3 },
+                                         { QStringLiteral( "expression" ), mixedRoot } } );
+    collection.insert( QStringLiteral( "type" ), QStringLiteral( "collection" ) );
+    collection.insert( QStringLiteral( "properties" ), properties );
+    options.insert( QStringLiteral( "PropertyCollection" ), collection );
+    options.insert( modeKey, QStringLiteral( "legacyImagesV1" ) );
+    options.insert( expressionKey, mixedRoot );
+  }
+
+  constexpr qint64 MAX_POINT_FILE_BYTES = 25LL * 1024LL * 1024LL;
   struct LandStarMetadata
   {
     QString region;
@@ -78,20 +111,6 @@ namespace
     QString projectName;
     QString source = QStringLiteral( "none" );
   };
-
-  enum class FixQuality
-  {
-    Fixed,
-    Rejected,
-    Unverified,
-  };
-
-  QString normalized( const QString &value )
-  {
-    QString result = value.trimmed().toLower();
-    result.remove( QRegularExpression( QStringLiteral( "[\\s_\\-()\\[\\].]" ) ) );
-    return result;
-  }
 
   bool matchesAnyAlias( const QString &value, const QStringList &aliases )
   {
@@ -227,70 +246,18 @@ namespace
     return metadata;
   }
 
-  QStringList parseCsvLine( const QString &line, const QChar delimiter )
-  {
-    QStringList fields;
-    QString current;
-    bool quoted = false;
-    for ( int i = 0; i < line.size(); ++i )
-    {
-      const QChar character = line.at( i );
-      if ( character == QLatin1Char( '"' ) )
-      {
-        if ( quoted && i + 1 < line.size() && line.at( i + 1 ) == QLatin1Char( '"' ) )
-        {
-          current.append( QLatin1Char( '"' ) );
-          ++i;
-        }
-        else
-        {
-          quoted = !quoted;
-        }
-      }
-      else if ( character == delimiter && !quoted )
-      {
-        fields.append( current.trimmed() );
-        current.clear();
-      }
-      else
-      {
-        current.append( character );
-      }
-    }
-    fields.append( current.trimmed() );
-    return fields;
-  }
-
-  QStringList splitLine( const QString &line, const QChar delimiter )
-  {
-    if ( delimiter.isSpace() )
-      return line.split( QRegularExpression( QStringLiteral( "\\s+" ) ), Qt::SkipEmptyParts );
-    return parseCsvLine( line, delimiter );
-  }
-
-  int findHeader( const QStringList &headers, const QStringList &aliases )
-  {
-    QSet<QString> wanted;
-    for ( const QString &alias : aliases )
-      wanted.insert( normalized( alias ) );
-    for ( int i = 0; i < headers.size(); ++i )
-    {
-      if ( wanted.contains( normalized( headers.at( i ) ) ) )
-        return i;
-    }
-    return -1;
-  }
-
   int findField( const QgsVectorLayer *layer, const QStringList &aliases )
   {
-    QSet<QString> wanted;
-    for ( const QString &alias : aliases )
-      wanted.insert( normalized( alias ) );
     const QgsFields fields = layer->fields();
-    for ( int i = 0; i < fields.count(); ++i )
+    for ( const QString &alias : aliases )
     {
-      if ( wanted.contains( normalized( fields.at( i ).name() ) ) || wanted.contains( normalized( layer->attributeAlias( i ) ) ) )
-        return i;
+      const QString key = normalized( alias );
+      for ( int i = 0; i < fields.count(); ++i )
+        if ( normalized( fields.at( i ).name() ) == key )
+          return i;
+      for ( int i = 0; i < fields.count(); ++i )
+        if ( normalized( layer->attributeAlias( i ) ) == key )
+          return i;
     }
     return -1;
   }
@@ -301,25 +268,6 @@ namespace
     value.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
     value.replace( QLatin1Char( ',' ), QLatin1Char( ' ' ) );
     return value.trimmed();
-  }
-
-  FixQuality classifyFixQuality( const QString &value )
-  {
-    const QString quality = normalized( value );
-    if ( quality.isEmpty() )
-      return FixQuality::Unverified;
-    if ( quality == QLatin1String( "0" ) || quality == QLatin1String( "1" )
-         || quality == QLatin1String( "2" ) || quality == QLatin1String( "5" )
-         || quality.contains( QStringLiteral( "float" ) ) || quality.contains( QStringLiteral( "single" ) )
-         || quality.contains( QStringLiteral( "autonomous" ) ) || quality.contains( QStringLiteral( "dgps" ) )
-         || quality.contains( QStringLiteral( "nofix" ) ) || quality.contains( QStringLiteral( "invalid" ) )
-         || quality.contains( QStringLiteral( "notfixed" ) ) || quality.contains( QStringLiteral( "미고정" ) ) )
-      return FixQuality::Rejected;
-    if ( quality == QLatin1String( "4" ) || quality.contains( QStringLiteral( "rtkfix" ) )
-         || quality.contains( QStringLiteral( "fixed" ) ) || quality == QLatin1String( "fix" )
-         || quality.contains( QStringLiteral( "고정" ) ) )
-      return FixQuality::Fixed;
-    return FixQuality::Unverified;
   }
 
   QString preserveLandStarSource( const QByteArray &bytes, const QFileInfo &sourceInfo, QgsProject *project, QString *error )
@@ -372,16 +320,183 @@ namespace
   }
 }
 
+namespace
+{
+  const QStringList hiddenSurveyFields = { QStringLiteral( "gps_accuracy_m" ), QStringLiteral( "landstar_id" ),
+    QStringLiteral( "landstar_code" ), QStringLiteral( "northing" ), QStringLiteral( "easting" ),
+    QStringLiteral( "elevation" ), QStringLiteral( "fix_status" ) };
+
+  bool hasBasicPhotoTab( QgsVectorLayer *layer, const QStringList &photos, bool legacyTime = false )
+  {
+    auto form = layer->editFormConfig();
+    if ( form.layout() != Qgis::AttributeFormLayout::DragAndDrop ) return false;
+    const auto tabs = form.invisibleRootContainer()->children();
+    if ( tabs.size() != 2 || tabs[0]->type() != Qgis::AttributeEditorType::Container
+         || tabs[1]->type() != Qgis::AttributeEditorType::Container || tabs[0]->name() != QStringLiteral( "기본 입력" )
+         || tabs[1]->name() != QStringLiteral( "상세정보" ) ) return false;
+    QStringList fields;
+    for ( auto *item : static_cast<QgsAttributeEditorContainer *>( tabs[0] )->children() )
+    {
+      if ( item->type() != Qgis::AttributeEditorType::Field ) return false;
+      fields << item->name();
+    }
+    QStringList expected = QStringList{QStringLiteral( "name" )} + photos + QStringList{QStringLiteral( "memo" )};
+    if ( legacyTime ) expected << QStringLiteral( "surveyed_at" );
+    return fields == expected;
+  }
+
+  bool isGeneratedFieldForm( QgsVectorLayer *layer, const QStringList &photos )
+  {
+    auto form = layer->editFormConfig();
+    if ( !form.uiForm().isEmpty() || !form.initFunction().isEmpty() || !form.initCode().isEmpty() ) return false;
+    if ( form.layout() == Qgis::AttributeFormLayout::AutoGenerated ) return true;
+    if ( form.layout() != Qgis::AttributeFormLayout::DragAndDrop ) return false;
+    QStringList fields;
+    bool hasPhotoGroup = false;
+    for ( auto *item : form.invisibleRootContainer()->children() )
+    {
+      if ( item->type() == Qgis::AttributeEditorType::Relation ) continue;
+      if ( item->type() == Qgis::AttributeEditorType::Field ) { fields << item->name(); continue; }
+      if ( item->type() != Qgis::AttributeEditorType::Container || hasPhotoGroup || item->name() != QStringLiteral( "현장사진" )
+           || fields != QStringList{QStringLiteral( "name" )} ) return false;
+      QStringList group;
+      for ( auto *field : static_cast<QgsAttributeEditorContainer *>( item )->children() )
+      {
+        if ( field->type() != Qgis::AttributeEditorType::Field ) return false;
+        group << field->name();
+      }
+      if ( group != photos ) return false;
+      hasPhotoGroup = true;
+    }
+    if ( hasPhotoGroup )
+    {
+      QStringList oldFields;
+      for ( const QString &field : QStringList{QStringLiteral( "name" ),QStringLiteral( "landstar_id" ),QStringLiteral( "landstar_code" ),
+             QStringLiteral( "category" ),QStringLiteral( "memo" ),QStringLiteral( "color" ),QStringLiteral( "northing" ),
+             QStringLiteral( "easting" ),QStringLiteral( "elevation" ),QStringLiteral( "fix_status" ),QStringLiteral( "gps_accuracy_m" ),
+             QStringLiteral( "surveyed_at" ),QStringLiteral( "source_device" ),QStringLiteral( "created_at" )} )
+        if ( layer->fields().indexFromName( field ) >= 0 ) oldFields << field;
+      return fields == oldFields;
+    }
+    QStringList available = layer->fields().names();
+    if ( !fields.contains( QStringLiteral( "fid" ) ) ) available.removeAll( QStringLiteral( "fid" ) );
+    if ( !fields.contains( photos.last() ) ) available.removeAll( photos.last() );
+    return fields == available;
+  }
+
+  bool isStockCompactForm( QgsVectorLayer *layer, const QStringList &photos )
+  {
+    // v1.2.9 generated a read-only timestamp on the basic tab. Migrate
+    // just that exact template, retaining relations and user-defined layouts.
+    const bool legacyTime = !hasBasicPhotoTab( layer, photos );
+    if ( legacyTime && !layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/compactFieldFormV2" ) ).toBool() ) return false;
+    if ( !hasBasicPhotoTab( layer, photos, legacyTime ) ) return false;
+    auto form = layer->editFormConfig();
+    if ( !form.uiForm().isEmpty() || !form.initFunction().isEmpty() || !form.initCode().isEmpty() ) return false;
+    QStringList details;
+    for ( auto *item : static_cast<QgsAttributeEditorContainer *>( form.invisibleRootContainer()->children()[1] )->children() )
+    {
+      if ( item->type() == Qgis::AttributeEditorType::Relation ) continue;
+      if ( item->type() != Qgis::AttributeEditorType::Field ) return false;
+      details << item->name();
+    }
+    QStringList expected;
+    for ( const QString &field : layer->fields().names() )
+      if ( !hiddenSurveyFields.contains( field ) && !photos.contains( field ) && field != QLatin1String( "name" )
+           && field != QLatin1String( "memo" ) && field != QLatin1String( "fid" ) && field != QLatin1String( "object_id" ) )
+        expected << field;
+    if ( legacyTime ) expected.removeAll( QStringLiteral( "surveyed_at" ) );
+    return details == expected;
+  }
+}
+
+bool SungsanSurveyBridge::isDefaultFieldLayer( QgsProject *project, QgsVectorLayer *layer )
+{
+  if ( !project || !layer || !layer->isValid() || layer->geometryType() != Qgis::GeometryType::Point
+       || layer->providerType() != QLatin1String( "ogr" ) ) return false;
+  const QStringList defaultObjectNames = {
+    QStringLiteral( "성산_현장객체" ), QStringLiteral( "성산 현장 객체" ),
+    QStringLiteral( "성산 현장객체" ), QStringLiteral( "메타_현장객체" ),
+    QStringLiteral( "메타이엔지_현장객체" ), QStringLiteral( "현장객체" ) };
+  if ( !defaultObjectNames.contains( layer->name() ) ) return false;
+  const QFileInfo database( layer->source().section( QLatin1Char( '|' ), 0, 0 ) );
+  const QString db = database.fileName();
+  const QString table = layer->source().section( QStringLiteral( "|layername=" ), 1, 1 ).section( QLatin1Char( '|' ), 0, 0 );
+  // The shared plugin preserves the source table, appending _2, _3, ... on
+  // collisions. Restrict that convention to its packaged data/field_data.gpkg.
+  static const QRegularExpression collisionSuffix( QStringLiteral( "_(?:[2-9]|[1-9][0-9]+)$" ) );
+  QString sharedTable = table;
+  sharedTable.remove( collisionSuffix );
+  const bool sharedObject = database.dir().dirName() == QLatin1String( "data" ) && db == QLatin1String( "field_data.gpkg" )
+      && ( defaultObjectNames.contains( sharedTable ) || sharedTable == QLatin1String( "sungsan_field_objects" )
+           || sharedTable == QLatin1String( "metaengi_field_objects" ) );
+  if ( !( sharedObject
+       || ( db == QLatin1String( "sungsan_field.gpkg" ) && table == QLatin1String( "sungsan_field_objects" ) )
+       || ( db == QLatin1String( "metaengi_field.gpkg" ) && table == QLatin1String( "metaengi_field_objects" ) ) ) ) return false;
+  for ( const QString &field : QStringList{QStringLiteral( "object_id" ),QStringLiteral( "name" ),QStringLiteral( "memo" ),
+         QStringLiteral( "surveyed_at" ),QStringLiteral( "photo_near" ),QStringLiteral( "photo_far" ),QStringLiteral( "photo_other" )} )
+    if ( layer->fields().indexFromName( field ) < 0 ) return false;
+  for ( const auto &brand : {QStringLiteral( "SungsanMobileGIS" ),QStringLiteral( "MetaEngiMobileGIS" )} )
+  {
+    const QString ns = brand == QLatin1String( "SungsanMobileGIS" ) ? QStringLiteral( "kr.co.sungsan.mobilegis" ) : QStringLiteral( "kr.co.metaengi.mobilegis" );
+    if ( project->readEntry( brand, QStringLiteral( "/fieldPackage" ) ) == ns + QStringLiteral( ".field-package/1" )
+         && layer->customProperty( ns + QStringLiteral( "/fieldObjects" ) ).toBool()
+         && layer->customProperty( ns + QStringLiteral( "/landstarImportTarget" ) ).toBool()
+         && layer->customProperty( ns + QStringLiteral( "/fieldPackage" ) ).toBool()
+         && layer->customProperty( ns + QStringLiteral( "/fieldPhotoLayerId" ), layer->id() ).toString() == layer->id() ) return true;
+  }
+  return false;
+}
+
+void SungsanSurveyBridge::setDefaultFieldForm( QgsVectorLayer *layer, const QStringList &photoFields )
+{
+  QgsEditFormConfig formConfig = layer->editFormConfig();
+  QList<QgsAttributeEditorElement *> savedRelations;
+  for ( QgsAttributeEditorElement *element : formConfig.invisibleRootContainer()->findElements( Qgis::AttributeEditorType::Relation ) )
+    savedRelations.append( element->clone( nullptr ) );
+  formConfig.clearTabs();
+  formConfig.setLayout( Qgis::AttributeFormLayout::DragAndDrop );
+  QgsAttributeEditorContainer *root = formConfig.invisibleRootContainer();
+  auto *basic = new QgsAttributeEditorContainer( tr( "기본 입력" ), root );
+  auto *details = new QgsAttributeEditorContainer( tr( "상세정보" ), root );
+  QStringList basicFields{ QStringLiteral( "name" ) };
+  basicFields.append( photoFields );
+  basicFields.append( QStringLiteral( "memo" ) );
+  for ( const QString &name : std::as_const( basicFields ) )
+  {
+    const int index = layer->fields().lookupField( name );
+    if ( index >= 0 )
+      basic->addChildElement( new QgsAttributeEditorField( name, index, basic ) );
+  }
+  for ( int index = 0; index < layer->fields().size(); ++index )
+  {
+    const QString name = layer->fields().at( index ).name();
+    if ( !basicFields.contains( name ) && !hiddenSurveyFields.contains( name ) && name != QLatin1String( "fid" ) && name != QLatin1String( "object_id" ) )
+      details->addChildElement( new QgsAttributeEditorField( name, index, details ) );
+  }
+  root->addChildElement( basic );
+  for ( QgsAttributeEditorElement *element : std::as_const( savedRelations ) )
+  {
+    details->addChildElement( element->clone( details ) );
+    delete element;
+  }
+  root->addChildElement( details );
+  layer->setEditFormConfig( formConfig );
+  layer->setCustomProperty( QStringLiteral( "kr.co.metaengi.mobilegis/compactFieldFormV2" ), true );
+}
+
 SungsanSurveyBridge::SungsanSurveyBridge( QObject *parent )
   : QObject( parent )
 {}
 
 QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, QgsVectorLayer *layer )
 {
-  const auto result = []( const bool ok, const bool prepared, const QString &warning = QString(), const QString &error = QString() ) {
+  const bool standardObjectLayer = isDefaultFieldLayer( project, layer );
+  const auto result = [standardObjectLayer]( const bool ok, const bool prepared, const QString &warning = QString(), const QString &error = QString() ) {
     return QVariantMap{
       { QStringLiteral( "ok" ), ok },
       { QStringLiteral( "prepared" ), prepared },
+      { QStringLiteral( "requiresManagedPhotos" ), standardObjectLayer },
       { QStringLiteral( "warning" ), warning },
       { QStringLiteral( "error" ), error },
       { QStringLiteral( "fieldsAdded" ), QStringList() },
@@ -394,15 +509,6 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
   if ( !layer || !layer->isValid() )
     return result( false, false, QString(), tr( "사진 기능을 준비할 유효한 조사 레이어가 없습니다." ) );
 
-  const QString originalLayerName = layer->name();
-  const QStringList defaultObjectNames = {
-    QStringLiteral( "성산_현장객체" ), QStringLiteral( "성산 현장 객체" ),
-    QStringLiteral( "성산 현장객체" ), QStringLiteral( "메타_현장객체" ),
-    QStringLiteral( "메타이엔지_현장객체" ), QStringLiteral( "현장객체" ) };
-  const bool standardObjectLayer = defaultObjectNames.contains( originalLayerName )
-    && layer->fields().lookupField( QStringLiteral( "object_id" ) ) >= 0
-    && layer->fields().lookupField( QStringLiteral( "name" ) ) >= 0
-    && layer->fields().lookupField( QStringLiteral( "photo_near" ) ) >= 0;
   if ( standardObjectLayer )
   {
     // Adopt desktop metadata without moving files or changing stored attributes.
@@ -418,7 +524,6 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
     layer->setCustomProperty( QStringLiteral( "kr.co.metaengi.mobilegis/fieldObjects" ), true );
     if ( !layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/photoObjectNameField" ) ).isValid() )
       layer->setCustomProperty( QStringLiteral( "kr.co.metaengi.mobilegis/photoObjectNameField" ), QStringLiteral( "name" ) );
-    layer->setName( QStringLiteral( "현장객체" ) );
   }
 
   const Qgis::GeometryType geometryType = QgsWkbTypes::geometryType( layer->wkbType() );
@@ -438,7 +543,7 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
   };
 
   // Prefer a previously prepared four-field mapping, then reuse the legacy
-  // Meta Engineering fields slot by slot. Short ss_photoN names remain valid for DBF
+  // Sungsan fields slot by slot. Short ss_photoN names remain valid for DBF
   // providers with a ten-character field-name limit.
   QStringList photoFields;
   const QByteArray configuredPhotoFieldsJson = layer->customProperty(
@@ -568,6 +673,10 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
       return warningResult;
     }
   }
+
+  const bool standardForm = standardObjectLayer && ( isGeneratedFieldForm( layer, photoFields ) || isStockCompactForm( layer, photoFields ) );
+  if ( standardForm )
+    layer->setName( QStringLiteral( "현장객체" ) );
 
   // A desktop-prepared choice wins. Otherwise prefer common Korean GIS asset
   // identifiers before generic name/id fields.
@@ -743,28 +852,21 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
     const QString fieldName = photoFields.at( slot );
     const int fieldIndex = layer->fields().lookupField( fieldName );
     layer->setFieldAlias( fieldIndex, photoAliases.at( slot ) );
-    layer->setEditorWidgetSetup( fieldIndex, QgsEditorWidgetSetup( QStringLiteral( "ExternalResource" ), photoWidgetOptions ) );
+    QVariantMap options = layer->editorWidgetSetup( fieldIndex ).config();
+    const bool existingRoot = layer->editorWidgetSetup( fieldIndex ).type() == QStringLiteral( "ExternalResource" )
+                              && options.value( QStringLiteral( "RelativeStorage" ) ).toInt() == 2;
+    for ( auto it = photoWidgetOptions.constBegin(); it != photoWidgetOptions.constEnd(); ++it )
+    {
+      if ( !existingRoot || it.key() != QStringLiteral( "RelativeStorage" ) )
+        options.insert( it.key(), it.value() );
+    }
+    if ( existingRoot )
+      configureManagedPhotoRoot( options, fieldName );
+    layer->setEditorWidgetSetup( fieldIndex, QgsEditorWidgetSetup( QStringLiteral( "ExternalResource" ), options ) );
     attachmentNaming.insert(
       fieldName,
       photoNameBaseExpression.arg( objectNameSafeExpression, escapedPhotoFolder, duplicateNameSuffixExpression, fixedPhotoSuffixes.at( slot ) ) );
     photoFieldsJson.append( fieldName );
-  }
-
-  const QStringList removedSurveyFields = {
-    QStringLiteral( "gps_accuracy_m" ), QStringLiteral( "landstar_id" ), QStringLiteral( "landstar_code" ),
-    QStringLiteral( "northing" ), QStringLiteral( "easting" ), QStringLiteral( "elevation" ), QStringLiteral( "fix_status" ) };
-  if ( standardObjectLayer )
-  {
-    // Existing values remain available for export and legacy LandStar exchange.
-    for ( const QString &name : removedSurveyFields )
-    {
-      const int index = layer->fields().lookupField( name );
-      if ( index >= 0 )
-        layer->setEditorWidgetSetup( index, QgsEditorWidgetSetup( QStringLiteral( "Hidden" ), QVariantMap() ) );
-    }
-    const int surveyedAtIndex = layer->fields().lookupField( QStringLiteral( "surveyed_at" ) );
-    if ( surveyedAtIndex >= 0 )
-      layer->setDefaultValueDefinition( surveyedAtIndex, QgsDefaultValue( QStringLiteral( "now()" ), false ) );
   }
 
   // Custom drag-and-drop forms only display elements which are explicitly in
@@ -772,46 +874,22 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
   // missing photo fields to one "현장사진" container. Auto-generated and UI
   // file forms need no tree changes and will discover the new fields normally.
   QgsEditFormConfig formConfig = layer->editFormConfig();
-  if ( standardObjectLayer
-       && !layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/compactFieldFormV2" ), false ).toBool() )
+  if ( standardForm )
   {
-    QList<QgsAttributeEditorElement *> savedRelations;
-    for ( QgsAttributeEditorElement *element : formConfig.invisibleRootContainer()->findElements( Qgis::AttributeEditorType::Relation ) )
-      savedRelations.append( element->clone( nullptr ) );
-    formConfig.clearTabs();
-    formConfig.setLayout( Qgis::AttributeFormLayout::DragAndDrop );
-    QgsAttributeEditorContainer *root = formConfig.invisibleRootContainer();
-    auto *basic = new QgsAttributeEditorContainer( tr( "기본 입력" ), root );
-    auto *details = new QgsAttributeEditorContainer( tr( "상세정보" ), root );
-    QStringList basicFields{ QStringLiteral( "name" ) };
-    basicFields.append( photoFields );
-    basicFields.append( QStringLiteral( "memo" ) );
-    basicFields.append( QStringLiteral( "surveyed_at" ) );
-    for ( const QString &name : std::as_const( basicFields ) )
+    for ( const QString &name : hiddenSurveyFields )
     {
       const int index = layer->fields().lookupField( name );
       if ( index >= 0 )
-        basic->addChildElement( new QgsAttributeEditorField( name, index, basic ) );
+        layer->setEditorWidgetSetup( index, QgsEditorWidgetSetup( QStringLiteral( "Hidden" ), QVariantMap() ) );
     }
-    for ( int index = 0; index < layer->fields().size(); ++index )
-    {
-      const QString name = layer->fields().at( index ).name();
-      if ( !basicFields.contains( name ) && name != QLatin1String( "fid" ) && name != QLatin1String( "object_id" ) && !removedSurveyFields.contains( name ) )
-        details->addChildElement( new QgsAttributeEditorField( name, index, details ) );
-    }
-    root->addChildElement( basic );
-    for ( QgsAttributeEditorElement *element : std::as_const( savedRelations ) )
-    {
-      details->addChildElement( element->clone( details ) );
-      delete element;
-    }
-    root->addChildElement( details );
-    const int surveyedAtIndex = layer->fields().lookupField( QStringLiteral( "surveyed_at" ) );
-    if ( surveyedAtIndex >= 0 )
-      formConfig.setReadOnly( surveyedAtIndex, true );
-    layer->setEditFormConfig( formConfig );
-    layer->setCustomProperty( QStringLiteral( "kr.co.metaengi.mobilegis/compactFieldFormV1" ), true );
-    layer->setCustomProperty( QStringLiteral( "kr.co.metaengi.mobilegis/compactFieldFormV2" ), true );
+    const int timeIndex = layer->fields().lookupField( QStringLiteral( "surveyed_at" ) );
+    if ( timeIndex >= 0 )
+      layer->setDefaultValueDefinition( timeIndex, QgsDefaultValue( QStringLiteral( "now()" ), false ) );
+  }
+  if ( standardForm && !hasBasicPhotoTab( layer, photoFields ) )
+  {
+    setDefaultFieldForm( layer, photoFields );
+    formConfig = layer->editFormConfig();
   }
   if ( formConfig.layout() == Qgis::AttributeFormLayout::DragAndDrop )
   {
@@ -827,7 +905,7 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
       const QList<QgsAttributeEditorElement *> containerElements = formRoot->findElements( Qgis::AttributeEditorType::Container );
       for ( QgsAttributeEditorElement *element : containerElements )
       {
-        if ( element->name() == QLatin1String( "현장사진" ) )
+        if ( element->name() == QStringLiteral( "현장사진" ) )
         {
           photoContainer = static_cast<QgsAttributeEditorContainer *>( element );
           break;
@@ -837,7 +915,7 @@ QVariantMap SungsanSurveyBridge::prepareFieldSurveyLayer( QgsProject *project, Q
       bool formChanged = false;
       for ( const QString &fieldName : std::as_const( photoFields ) )
       {
-        if ( fieldsInForm.contains( fieldName ) )
+        if ( fieldsInForm.contains( fieldName ) || ( !standardForm && !fieldsAdded.contains( fieldName ) ) )
           continue;
 
         if ( !photoContainer )
@@ -1058,18 +1136,21 @@ QgsVectorLayer *SungsanSurveyBridge::selectTargetLayer( QgsProject *project, Qgs
 
   const auto usableFieldObjectLayer = []( QgsVectorLayer *layer ) {
     if ( !layer || !layer->isValid() || QgsWkbTypes::geometryType( layer->wkbType() ) != Qgis::GeometryType::Point
-         || !QgsWkbTypes::hasZ( layer->wkbType() ) || !layer->supportsEditing() )
+         || !QgsWkbTypes::hasZ( layer->wkbType() ) || layer->readOnly() || !layer->supportsEditing() )
       return false;
 
-    const bool markedForFieldObjects = layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/fieldObjects" ), false ).toBool() || layer->name() == QStringLiteral( "메타이엔지_현장객체" );
+    const bool markedForFieldObjects = layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/fieldObjects" ), false ).toBool()
+                                       || layer->customProperty( QStringLiteral( "kr.co.sungsan.mobilegis/fieldObjects" ), false ).toBool()
+                                       || layer->name() == QStringLiteral( "성산_현장객체" )
+                                       || layer->name() == QStringLiteral( "메타이엔지_현장객체" );
     if ( !markedForFieldObjects )
       return false;
 
+    // Current Meta projects store coordinates in the geometry. Legacy projects
+    // can additionally store the original instrument attributes.
     const QStringList requiredFields = {
-      QStringLiteral( "object_id" ), QStringLiteral( "name" ), QStringLiteral( "landstar_id" ),
-      QStringLiteral( "landstar_code" ), QStringLiteral( "northing" ), QStringLiteral( "easting" ),
-      QStringLiteral( "elevation" ), QStringLiteral( "fix_status" ), QStringLiteral( "gps_accuracy_m" ),
-      QStringLiteral( "surveyed_at" ), QStringLiteral( "source_device" ), QStringLiteral( "photo_near" ),
+      QStringLiteral( "object_id" ), QStringLiteral( "name" ), QStringLiteral( "surveyed_at" ),
+      QStringLiteral( "source_device" ), QStringLiteral( "photo_near" ),
       QStringLiteral( "photo_far" ), QStringLiteral( "photo_other" ),
     };
     return std::all_of( requiredFields.cbegin(), requiredFields.cend(), [layer]( const QString &fieldName ) {
@@ -1077,8 +1158,6 @@ QgsVectorLayer *SungsanSurveyBridge::selectTargetLayer( QgsProject *project, Qgs
     } );
   };
 
-  if ( usableFieldObjectLayer( preferredLayer ) )
-    return preferredLayer;
   if ( !project )
     return nullptr;
 
@@ -1092,10 +1171,13 @@ QgsVectorLayer *SungsanSurveyBridge::selectTargetLayer( QgsProject *project, Qgs
       continue;
 
     compatibleTargets.append( layer );
-    if ( layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/landstarImportTarget" ), false ).toBool() )
+    if ( layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/landstarImportTarget" ), false ).toBool()
+         || layer->customProperty( QStringLiteral( "kr.co.sungsan.mobilegis/landstarImportTarget" ), false ).toBool() )
       explicitTargets.append( layer );
   }
 
+  if ( explicitTargets.isEmpty() && compatibleTargets.contains( preferredLayer ) )
+    return preferredLayer;
   const QList<QgsVectorLayer *> &candidates = explicitTargets.isEmpty() ? compatibleTargets : explicitTargets;
   if ( candidates.size() == 1 )
     return candidates.constFirst();
@@ -1110,7 +1192,7 @@ QgsVectorLayer *SungsanSurveyBridge::selectTargetLayer( QgsProject *project, Qgs
   return nullptr;
 }
 
-QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, QgsProject *project, QgsVectorLayer *preferredLayer )
+QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, QgsProject *project, QgsVectorLayer *preferredLayer, bool allowNew, bool allowUpdate )
 {
   const QFileInfo info( filePath );
   if ( !info.isFile() || info.size() <= 0 )
@@ -1122,7 +1204,7 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
   QgsVectorLayer *layer = selectTargetLayer( project, preferredLayer, &targetLayerError );
   if ( !layer )
     return errorResult( targetLayerError.isEmpty()
-                          ? tr( "측점을 저장할 메타이엔지 현장객체 레이어가 없습니다. PC 플러그인에서 현장 패키지를 다시 만들어 주세요." )
+                          ? tr( "측점을 저장할 현장객체 레이어가 없습니다. PC 플러그인에서 현장 패키지를 다시 만들어 주세요." )
                           : targetLayerError );
 
   QFile file( filePath );
@@ -1146,185 +1228,17 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
   const QString text = decoder.decode( bytes );
   if ( decoder.hasError() )
     return errorResult( tr( "LandStar 측점 파일 문자 인코딩이 올바르지 않습니다. Android에서는 UTF-8 또는 Windows-949 파일을 선택해 주세요." ) );
-  QStringList lines = text.split( QRegularExpression( QStringLiteral( "\\r?\\n" ) ), Qt::SkipEmptyParts );
-  lines.erase( std::remove_if( lines.begin(), lines.end(), []( const QString &line ) {
-                 const QString trimmed = line.trimmed();
-                 return trimmed.isEmpty() || trimmed.startsWith( QLatin1Char( '#' ) ) || trimmed.startsWith( QStringLiteral( "//" ) );
-               } ),
-               lines.end() );
-  if ( lines.isEmpty() )
-    return errorResult( tr( "LandStar 측점 파일에 읽을 행이 없습니다." ) );
-  if ( lines.size() > MAX_POINT_ROWS + 1 )
-    return errorResult( tr( "LandStar 측점 수가 안전 제한(200,000개)을 초과했습니다." ) );
-
-  const QString firstLine = lines.constFirst();
-  QChar delimiter = QLatin1Char( ',' );
-  if ( firstLine.count( QLatin1Char( '\t' ) ) > firstLine.count( QLatin1Char( ',' ) ) )
-    delimiter = QLatin1Char( '\t' );
-  else if ( !firstLine.contains( QLatin1Char( ',' ) ) && !firstLine.contains( QLatin1Char( '\t' ) ) )
-    delimiter = QLatin1Char( ' ' );
-
-  const QStringList firstFields = splitLine( firstLine, delimiter );
-  bool coordinateNumeric = false;
-  if ( firstFields.size() >= 3 )
-  {
-    bool northOk = false;
-    bool eastOk = false;
-    firstFields.at( 1 ).toDouble( &northOk );
-    firstFields.at( 2 ).toDouble( &eastOk );
-    coordinateNumeric = northOk && eastOk;
-  }
-  const bool hasHeader = !coordinateNumeric;
-  const QStringList headers = hasHeader ? firstFields : QStringList();
-
-  int nameColumn = 0;
-  int northColumn = 1;
-  int eastColumn = 2;
-  int elevationColumn = 3;
-  int codeColumn = 4;
-  int fixColumn = -1;
-  int timeColumn = -1;
-  int accuracyColumn = -1;
-  double accuracyScaleToMeters = 1.0;
-  if ( hasHeader )
-  {
-    nameColumn = findHeader( headers, { QStringLiteral( "name" ), QStringLiteral( "point" ), QStringLiteral( "pointname" ), QStringLiteral( "pointid" ), QStringLiteral( "id" ), QStringLiteral( "pt" ), QStringLiteral( "측점" ), QStringLiteral( "점번호" ), QStringLiteral( "측점명" ) } );
-    northColumn = findHeader( headers, { QStringLiteral( "n" ), QStringLiteral( "north" ), QStringLiteral( "northing" ), QStringLiteral( "x" ), QStringLiteral( "북" ), QStringLiteral( "위도" ), QStringLiteral( "latitude" ), QStringLiteral( "lat" ) } );
-    eastColumn = findHeader( headers, { QStringLiteral( "e" ), QStringLiteral( "east" ), QStringLiteral( "easting" ), QStringLiteral( "y" ), QStringLiteral( "동" ), QStringLiteral( "경도" ), QStringLiteral( "longitude" ), QStringLiteral( "lon" ) } );
-    elevationColumn = findHeader( headers, { QStringLiteral( "z" ), QStringLiteral( "elevation" ), QStringLiteral( "elev" ), QStringLiteral( "height" ), QStringLiteral( "h" ), QStringLiteral( "표고" ), QStringLiteral( "고도" ) } );
-    codeColumn = findHeader( headers, { QStringLiteral( "code" ), QStringLiteral( "description" ), QStringLiteral( "desc" ), QStringLiteral( "featurecode" ), QStringLiteral( "코드" ), QStringLiteral( "설명" ) } );
-    fixColumn = findHeader( headers, { QStringLiteral( "fix" ), QStringLiteral( "solution" ), QStringLiteral( "quality" ), QStringLiteral( "status" ), QStringLiteral( "고정상태" ) } );
-    timeColumn = findHeader( headers, { QStringLiteral( "time" ), QStringLiteral( "datetime" ), QStringLiteral( "surveytime" ), QStringLiteral( "측량시간" ) } );
-    accuracyColumn = findHeader( headers, {
-                                             QStringLiteral( "hacc" ), QStringLiteral( "hacc(m)" ), QStringLiteral( "hacc(cm)" ), QStringLiteral( "hacc(mm)" ),
-                                             QStringLiteral( "horizontalaccuracy" ), QStringLiteral( "horizontalaccuracy(m)" ), QStringLiteral( "horizontalaccuracy(cm)" ), QStringLiteral( "horizontalaccuracy(mm)" ),
-                                             QStringLiteral( "haccuracy" ), QStringLiteral( "haccuracy(m)" ), QStringLiteral( "haccuracy(cm)" ), QStringLiteral( "haccuracy(mm)" ),
-                                             QStringLiteral( "horizontalprecision" ), QStringLiteral( "horizontalprecision(m)" ), QStringLiteral( "horizontalprecision(cm)" ), QStringLiteral( "horizontalprecision(mm)" ),
-                                             QStringLiteral( "hrms" ), QStringLiteral( "hrms(m)" ), QStringLiteral( "hrms(cm)" ), QStringLiteral( "hrms(mm)" ),
-                                             QStringLiteral( "rms" ), QStringLiteral( "rms(m)" ), QStringLiteral( "rms(cm)" ), QStringLiteral( "rms(mm)" ),
-                                             QStringLiteral( "accuracy" ), QStringLiteral( "accuracy(m)" ), QStringLiteral( "accuracy(cm)" ), QStringLiteral( "accuracy(mm)" ),
-                                             QStringLiteral( "수평정확도" ), QStringLiteral( "수평정확도(m)" ), QStringLiteral( "수평정확도(cm)" ), QStringLiteral( "수평정확도(mm)" ),
-                                             QStringLiteral( "정확도" ), QStringLiteral( "정확도(m)" ), QStringLiteral( "정확도(cm)" ), QStringLiteral( "정확도(mm)" ),
-                                           } );
-    if ( accuracyColumn >= 0 )
-    {
-      const QString accuracyHeader = normalized( headers.at( accuracyColumn ) );
-      if ( accuracyHeader.endsWith( QStringLiteral( "mm" ) ) )
-        accuracyScaleToMeters = 0.001;
-      else if ( accuracyHeader.endsWith( QStringLiteral( "cm" ) ) )
-        accuracyScaleToMeters = 0.01;
-    }
-  }
-  if ( northColumn < 0 || eastColumn < 0 || elevationColumn < 0 )
-    return errorResult( tr( "측점 파일에서 북ing(N)·동ing(E)·표고(Z) 열을 모두 찾지 못했습니다." ) );
-
-  bool coordinatesAreWgs84 = false;
-  if ( hasHeader )
-  {
-    const QString northHeader = normalized( headers.at( northColumn ) );
-    const QString eastHeader = normalized( headers.at( eastColumn ) );
-    const QSet<QString> latitudeHeaders = { QStringLiteral( "latitude" ), QStringLiteral( "lat" ), QStringLiteral( "위도" ) };
-    const QSet<QString> longitudeHeaders = { QStringLiteral( "longitude" ), QStringLiteral( "lon" ), QStringLiteral( "경도" ) };
-    coordinatesAreWgs84 = latitudeHeaders.contains( northHeader ) && longitudeHeaders.contains( eastHeader );
-    if ( latitudeHeaders.contains( northHeader ) != longitudeHeaders.contains( eastHeader ) )
-      return errorResult( tr( "경위도 머리글은 latitude/longitude(또는 lat/lon) 쌍으로 함께 있어야 합니다." ) );
-  }
-
-  QList<PointRecord> records;
-  const int startRow = hasHeader ? 1 : 0;
-  int skipped = 0;
-  int fixedQuality = 0;
-  int unverifiedQuality = 0;
-  int rejectedQuality = 0;
-  int verifiedAccuracy = 0;
-  int unverifiedAccuracy = 0;
-  for ( int row = startRow; row < lines.size(); ++row )
-  {
-    const QStringList values = splitLine( lines.at( row ), delimiter );
-    if ( northColumn >= values.size() || eastColumn >= values.size() || elevationColumn >= values.size() )
-    {
-      ++skipped;
-      continue;
-    }
-    bool northOk = false;
-    bool eastOk = false;
-    PointRecord record;
-    record.northing = values.at( northColumn ).toDouble( &northOk );
-    record.easting = values.at( eastColumn ).toDouble( &eastOk );
-    if ( !northOk || !eastOk || !std::isfinite( record.northing ) || !std::isfinite( record.easting ) )
-    {
-      ++skipped;
-      continue;
-    }
-    if ( coordinatesAreWgs84
-         && ( record.easting < -180.0 || record.easting > 180.0
-              || record.northing < -90.0 || record.northing > 90.0 ) )
-      return errorResult( tr( "latitude/longitude 머리글의 좌표가 WGS84 유효 범위를 벗어났습니다." ) );
-    if ( nameColumn >= 0 && nameColumn < values.size() )
-      record.name = values.at( nameColumn ).trimmed();
-    if ( record.name.isEmpty() )
-    {
-      ++skipped;
-      continue;
-    }
-    record.elevation = values.at( elevationColumn ).toDouble( &record.elevationValid );
-    if ( !record.elevationValid || !std::isfinite( record.elevation ) )
-    {
-      ++skipped;
-      continue;
-    }
-    if ( codeColumn >= 0 && codeColumn < values.size() )
-      record.code = values.at( codeColumn ).trimmed();
-    if ( fixColumn >= 0 && fixColumn < values.size() )
-      record.fixStatus = values.at( fixColumn ).trimmed();
-    if ( timeColumn >= 0 && timeColumn < values.size() )
-      record.surveyedAt = values.at( timeColumn ).trimmed();
-    if ( accuracyColumn >= 0 && accuracyColumn < values.size() )
-    {
-      record.horizontalAccuracy = values.at( accuracyColumn ).toDouble( &record.horizontalAccuracyValid );
-      record.horizontalAccuracyValid = record.horizontalAccuracyValid
-                                       && std::isfinite( record.horizontalAccuracy )
-                                       && record.horizontalAccuracy >= 0.0;
-      if ( record.horizontalAccuracyValid )
-        record.horizontalAccuracy *= accuracyScaleToMeters;
-    }
-    const FixQuality quality = classifyFixQuality( record.fixStatus );
-    if ( quality == FixQuality::Rejected )
-    {
-      ++skipped;
-      ++rejectedQuality;
-      continue;
-    }
-    if ( quality == FixQuality::Fixed )
-      ++fixedQuality;
-    else
-      ++unverifiedQuality;
-    if ( record.horizontalAccuracyValid )
-      ++verifiedAccuracy;
-    else
-      ++unverifiedAccuracy;
-    records.append( record );
-  }
-  if ( records.isEmpty() )
-    return errorResult( rejectedQuality > 0
-                          ? tr( "FIX가 아닌 측점만 있어 가져오기를 중단했습니다. LandStar에서 RTK FIX 상태를 확인하세요." )
-                          : tr( "유효한 LandStar 측점 좌표를 찾지 못했습니다." ) );
-
-  QSet<QString> incomingNames;
-  for ( const PointRecord &record : std::as_const( records ) )
-  {
-    const QString key = record.name.trimmed().toCaseFolded();
-    if ( incomingNames.contains( key ) )
-      return errorResult( tr( "측점 파일에 같은 측점명 '%1'이 두 번 이상 있습니다. 잘못된 점을 갱신하지 않도록 가져오기를 중단했습니다." ).arg( record.name ) );
-    incomingNames.insert( key );
-  }
-
+  LandStarPointFile::Parsed parsed;
+  const QString parseError = LandStarPointFile::parse( text, parsed );
+  if ( !parseError.isEmpty() )
+    return errorResult( parseError );
+  int skipped = parsed.skipped;
   if ( !layer->crs().isValid() )
-    return errorResult( tr( "메타이엔지 현장객체 레이어의 좌표계가 올바르지 않아 측점을 저장하지 않았습니다." ) );
+    return errorResult( tr( "현장객체 레이어의 좌표계가 올바르지 않아 측점을 저장하지 않았습니다." ) );
 
   const QString targetCrsAuthId = layer->crs().authid();
   QString sourceCrsAuthId = QStringLiteral( "EPSG:4326" );
-  if ( !coordinatesAreWgs84 )
+  if ( !parsed.coordinatesAreWgs84 )
   {
     bool confirmationRead = false;
     const bool crsConfirmed = project && project->readBoolEntry(
@@ -1344,7 +1258,7 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
     sourceCrsAuthId = confirmedAuthId;
   }
 
-  const int idField = findField( layer, { QStringLiteral( "landstar_id" ) } );
+  const int instrumentField = findField( layer, { QStringLiteral( "landstar_id" ) } );
   const int objectIdField = findField( layer, { QStringLiteral( "object_id" ) } );
   const int nameField = findField( layer, { QStringLiteral( "name" ) } );
   const int codeField = findField( layer, { QStringLiteral( "landstar_code" ), QStringLiteral( "code" ), QStringLiteral( "description" ), QStringLiteral( "desc" ), QStringLiteral( "category" ), QStringLiteral( "코드" ), QStringLiteral( "종류" ) } );
@@ -1356,6 +1270,9 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
   const int timeField = findField( layer, { QStringLiteral( "surveyed_at" ), QStringLiteral( "survey_time" ), QStringLiteral( "measured_at" ), QStringLiteral( "측량시간" ) } );
   const int sourceField = findField( layer, { QStringLiteral( "source_device" ), QStringLiteral( "source" ), QStringLiteral( "자료출처" ) } );
 
+  // A manual point may have exactly the same display name. In compact
+  // projects, only re-import into records originally written by LandStar.
+  const int idField = instrumentField >= 0 ? instrumentField : nameField;
   QHash<QString, QgsFeatureId> existingByName;
   QSet<QString> duplicateExistingNames;
   QSet<QgsFeatureId> existingMissingObjectId;
@@ -1367,13 +1284,17 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
     QgsAttributeList subsetOfAttributes { idField };
     if ( objectIdField >= 0 )
       subsetOfAttributes.append( objectIdField );
-    if ( nameField >= 0 )
+    if ( nameField >= 0 && nameField != idField )
       subsetOfAttributes.append( nameField );
+    if ( instrumentField < 0 )
+      subsetOfAttributes.append( sourceField );
     request.setSubsetOfAttributes( subsetOfAttributes );
     request.setFlags( Qgis::FeatureRequestFlag::NoGeometry );
     QgsFeatureIterator iterator = layer->getFeatures( request );
     while ( iterator.nextFeature( existing ) )
     {
+      if ( instrumentField < 0 && existing.attribute( sourceField ).toString() != QLatin1String( "LandStar" ) )
+        continue;
       const QString key = existing.attribute( idField ).toString().trimmed().toCaseFolded();
       if ( !key.isEmpty() )
       {
@@ -1390,6 +1311,8 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
   }
   if ( !duplicateExistingNames.isEmpty() )
     return errorResult( tr( "기존 현장객체에 중복된 LandStar 측점명이 있어 안전하게 갱신할 수 없습니다. QGIS에서 중복 측점명을 먼저 정리하세요." ) );
+  if ( layer->isEditCommandActive() )
+    return errorResult( tr( "진행 중인 레이어 편집을 마친 뒤 측점 파일을 다시 열어 주세요." ) );
 
   QString auditError;
   const QString auditPath = preserveLandStarSource( auditBytes, info, project, &auditError );
@@ -1404,14 +1327,23 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
     startedEditing = true;
   }
 
+  FeatureModel permissions;
+  permissions.setCurrentLayer( layer );
+  layer->beginEditCommand( tr( "LandStar 측점 가져오기" ) );
+  const auto abortImport = [&]( const QString &message ) {
+    layer->destroyEditCommand();
+    if ( startedEditing )
+      layer->rollBack();
+    return errorResult( message );
+  };
   int added = 0;
   int updated = 0;
   const bool layerHasZ = QgsWkbTypes::hasZ( layer->wkbType() );
   const QgsCoordinateReferenceSystem wgs84( QStringLiteral( "EPSG:4326" ) );
-  const bool transformLonLat = coordinatesAreWgs84 && layer->crs() != wgs84;
+  const bool transformLonLat = parsed.coordinatesAreWgs84 && layer->crs() != wgs84;
   QgsCoordinateTransform coordinateTransform( wgs84, layer->crs(), project ? project->transformContext() : QgsCoordinateTransformContext() );
 
-  for ( const PointRecord &record : std::as_const( records ) )
+  for ( const LandStarPointFile::PointRecord &record : std::as_const( parsed.records ) )
   {
     QgsPointXY mapPoint( record.easting, record.northing );
     if ( transformLonLat )
@@ -1443,7 +1375,7 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
         feature.setAttribute( index, value );
     };
     QSet<int> fieldsToClearOnUpdate;
-    setValue( idField, record.name );
+    setValue( instrumentField, record.name );
     if ( !record.code.isEmpty() )
       setValue( codeField, record.code );
     else if ( codeField >= 0 )
@@ -1471,42 +1403,40 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
     if ( idField >= 0 && !key.isEmpty() && existingIt != existingByName.constEnd() )
     {
       const QgsFeatureId featureId = existingIt.value();
+      permissions.setFeature( layer->getFeature( featureId ) );
+      if ( !allowUpdate || permissions.attributeEditingLocked() || permissions.geometryEditingLocked() )
+        return abortImport( tr( "측점 '%1'의 좌표·속성 수정 권한이 없어 가져오기를 취소했습니다." ).arg( record.name ) );
       QgsGeometry updatedGeometry = feature.geometry();
-      if ( !layer->changeGeometry( featureId, updatedGeometry ) )
-      {
-        ++skipped;
-        continue;
-      }
+      QgsAttributeMap changes;
       for ( int fieldIndex = 0; fieldIndex < feature.fields().count(); ++fieldIndex )
       {
         if ( feature.attribute( fieldIndex ).isValid() && !feature.attribute( fieldIndex ).isNull() )
-          layer->changeAttributeValue( featureId, fieldIndex, feature.attribute( fieldIndex ) );
+          changes.insert( fieldIndex, feature.attribute( fieldIndex ) );
       }
       for ( const int fieldIndex : std::as_const( fieldsToClearOnUpdate ) )
-        layer->changeAttributeValue( featureId, fieldIndex, QVariant() );
+        changes.insert( fieldIndex, QVariant() );
       if ( existingMissingObjectId.remove( featureId ) )
-        layer->changeAttributeValue( featureId, objectIdField, QUuid::createUuid().toString( QUuid::WithoutBraces ) );
+        changes.insert( objectIdField, QUuid::createUuid().toString( QUuid::WithoutBraces ) );
       if ( existingMissingName.remove( featureId ) )
-        layer->changeAttributeValue( featureId, nameField, record.name );
+        changes.insert( nameField, record.name );
+      if ( !layer->changeGeometry( featureId, updatedGeometry, true ) || !layer->changeAttributeValues( featureId, changes, QgsAttributeMap(), true ) )
+        return abortImport( tr( "측점 '%1'의 좌표·속성을 함께 저장하지 못해 가져오기를 취소했습니다." ).arg( record.name ) );
       ++updated;
     }
     else
     {
       setValue( objectIdField, QUuid::createUuid().toString( QUuid::WithoutBraces ) );
       setValue( nameField, record.name );
-      if ( layer->addFeature( feature ) )
-      {
-        ++added;
-        if ( idField >= 0 && !key.isEmpty() )
-          existingByName.insert( key, feature.id() );
-      }
-      else
-      {
-        ++skipped;
-      }
+      permissions.setFeature( feature );
+      if ( !allowNew || permissions.featureAdditionLocked() )
+        return abortImport( tr( "측점 '%1'의 추가 권한이 없어 가져오기를 취소했습니다." ).arg( record.name ) );
+      if ( !layer->addFeature( feature ) )
+        return abortImport( tr( "측점 '%1'을 저장하지 못해 가져오기를 취소했습니다." ).arg( record.name ) );
+      ++added;
     }
   }
 
+  layer->endEditCommand();
   if ( startedEditing && !layer->commitChanges() )
   {
     const QString details = layer->commitErrors().join( QStringLiteral( "; " ) );
@@ -1525,12 +1455,12 @@ QVariantMap SungsanSurveyBridge::importLandStarFile( const QString &filePath, Qg
     { QStringLiteral( "added" ), added },
     { QStringLiteral( "updated" ), updated },
     { QStringLiteral( "skipped" ), skipped },
-    { QStringLiteral( "fixedQuality" ), fixedQuality },
-    { QStringLiteral( "unverifiedQuality" ), unverifiedQuality },
-    { QStringLiteral( "rejectedQuality" ), rejectedQuality },
-    { QStringLiteral( "verifiedAccuracy" ), verifiedAccuracy },
-    { QStringLiteral( "unverifiedAccuracy" ), unverifiedAccuracy },
-    { QStringLiteral( "coordinateMode" ), coordinatesAreWgs84 ? QStringLiteral( "WGS84" ) : QStringLiteral( "PROJECTED" ) },
+    { QStringLiteral( "fixedQuality" ), parsed.fixedQuality },
+    { QStringLiteral( "unverifiedQuality" ), parsed.unverifiedQuality },
+    { QStringLiteral( "rejectedQuality" ), parsed.rejectedQuality },
+    { QStringLiteral( "verifiedAccuracy" ), parsed.verifiedAccuracy },
+    { QStringLiteral( "unverifiedAccuracy" ), parsed.unverifiedAccuracy },
+    { QStringLiteral( "coordinateMode" ), parsed.coordinatesAreWgs84 ? QStringLiteral( "WGS84" ) : QStringLiteral( "PROJECTED" ) },
     { QStringLiteral( "sourceCrs" ), sourceCrsAuthId },
     { QStringLiteral( "targetCrs" ), targetCrsAuthId },
     { QStringLiteral( "auditPath" ), auditPath },
@@ -1557,7 +1487,7 @@ QVariantMap SungsanSurveyBridge::exportCadText( QgsVectorLayer *layer, const QSt
   QTextStream stream( &file );
   stream.setEncoding( QStringConverter::Utf8 );
 
-  const int idField = findField( layer, { QStringLiteral( "landstar_id" ), QStringLiteral( "point_id" ), QStringLiteral( "point_name" ), QStringLiteral( "object_id" ), QStringLiteral( "name" ), QStringLiteral( "측점명" ), QStringLiteral( "객체명" ) } );
+  const int idField = findField( layer, { QStringLiteral( "landstar_id" ), QStringLiteral( "point_id" ), QStringLiteral( "point_name" ), QStringLiteral( "name" ), QStringLiteral( "object_id" ), QStringLiteral( "측점명" ), QStringLiteral( "객체명" ) } );
   const int codeField = findField( layer, { QStringLiteral( "landstar_code" ), QStringLiteral( "code" ), QStringLiteral( "description" ), QStringLiteral( "desc" ), QStringLiteral( "category" ), QStringLiteral( "코드" ), QStringLiteral( "종류" ) } );
   const int elevationField = findField( layer, { QStringLiteral( "elevation" ), QStringLiteral( "elev" ), QStringLiteral( "height" ), QStringLiteral( "z" ), QStringLiteral( "표고" ) } );
 
@@ -1594,4 +1524,79 @@ QVariantMap SungsanSurveyBridge::exportCadText( QgsVectorLayer *layer, const QSt
     { QStringLiteral( "path" ), outputPath },
     { QStringLiteral( "count" ), count },
   };
+}
+
+QString SungsanSurveyBridge::returnPhotoSettings( QgsProject *project )
+{
+  QDomDocument doc;
+  QDomElement root = doc.createElement( QStringLiteral( "photoExport" ) );
+  doc.appendChild( root );
+  const auto layers = project->layers<QgsVectorLayer *>();
+  for ( QgsVectorLayer *layer : layers )
+  {
+    if ( !layer->isValid() || !layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/managedFieldPhotos" ) ).toBool() )
+      continue;
+
+    const auto fields = QJsonDocument::fromJson( layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/fieldPhotoFields" ) ).toString().toUtf8() ).array();
+    QDomElement entry = doc.createElement( QStringLiteral( "layer" ) );
+    entry.setAttribute( QStringLiteral( "id" ), layer->id() );
+    QSet<QString> seen;
+    QStringList occupied;
+    for ( const QJsonValue &field : fields )
+    {
+      const QString name = field.toString();
+      const int index = layer->fields().indexFromName( name );
+      if ( index < 0 || seen.contains( name ) )
+        return QStringLiteral( "<invalid/>" );
+      const QgsEditorWidgetSetup setup = layer->editorWidgetSetup( index );
+      if ( setup.type() != QStringLiteral( "ExternalResource" ) )
+        return QStringLiteral( "<invalid/>" );
+      seen.insert( name );
+      occupied << QStringLiteral( "coalesce(%1, '') <> ''" ).arg( QgsExpression::quotedColumnRef( name ) );
+      QDomElement slot = doc.createElement( QStringLiteral( "field" ) );
+      slot.setAttribute( QStringLiteral( "name" ), name );
+      slot.setAttribute( QStringLiteral( "index" ), index );
+      slot.setAttribute( QStringLiteral( "alias" ), layer->attributeAlias( index ) );
+      slot.appendChild( QgsXmlUtils::writeVariant( setup.config(), doc ) );
+      entry.appendChild( slot );
+    }
+    if ( fields.size() != 4 )
+      return QStringLiteral( "<invalid/>" );
+    QStringList photoNames;
+    for ( const auto field : fields )
+      photoNames << field.toString();
+    if ( isDefaultFieldLayer( project, layer ) && layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/compactFieldFormV2" ) ).toBool()
+         && isStockCompactForm( layer, photoNames ) )
+    {
+      QDomElement compact = doc.createElement( QStringLiteral( "managedForm" ) );
+      for ( auto *tab : layer->editFormConfig().invisibleRootContainer()->children() )
+      {
+        QDomElement group = doc.createElement( QStringLiteral( "tab" ) );
+        group.setAttribute( QStringLiteral( "name" ), tab->name() );
+        for ( auto *item : static_cast<QgsAttributeEditorContainer *>( tab )->children() )
+        {
+          if ( item->type() == Qgis::AttributeEditorType::Field )
+          {
+            QDomElement field = doc.createElement( QStringLiteral( "field" ) );
+            field.setAttribute( QStringLiteral( "name" ), item->name() );
+            group.appendChild( field );
+          }
+        }
+        compact.appendChild( group );
+      }
+      entry.appendChild( compact );
+    }
+    // The automatic survey preparation pass can inspect every CAD layer. Do not
+    // modify those legacy forms unless a field photo is actually in use.
+    if ( !layer->customProperty( QStringLiteral( "kr.co.metaengi.mobilegis/fieldObjects" ) ).toBool() )
+    {
+      QgsFeature used;
+      QgsFeatureRequest request;
+      request.setFilterExpression( occupied.join( QStringLiteral( " OR " ) ) ).setLimit( 1 ).setFlags( Qgis::FeatureRequestFlag::NoGeometry ).setNoAttributes();
+      if ( !layer->getFeatures( request ).nextFeature( used ) )
+        continue;
+    }
+    root.appendChild( entry );
+  }
+  return root.hasChildNodes() ? doc.toString( -1 ) : QString();
 }

@@ -191,7 +191,6 @@ ApplicationWindow {
     Component.onCompleted: {
       Application.styleHints.colorScheme = Theme.darkTheme ? Qt.ColorScheme.Dark : Qt.ColorScheme.Light;
     }
-
     function onDarkThemeChanged() {
       Application.styleHints.colorScheme = Theme.darkTheme ? Qt.ColorScheme.Dark : Qt.ColorScheme.Light;
     }
@@ -468,16 +467,22 @@ ApplicationWindow {
     enableNtrip: positioningSettings.enableNtrip
     ntripSettings: PositioningUtils.createNtripSettings(positioningSettings.ntripSettings)
 
-    onPositionInformationChanged: {
-      if (active) {
+    onReceiverSampleReceived: {
+      if (active && !mainWindow.sungsanPositionSwitchPending && deviceId === (positioningSettings.positioningDevice || "")) {
         mainWindow.sungsanLastGnssReceiptMs = Date.now();
         mainWindow.sungsanGnssFresh = !!positionSource.positionInformation
+          && positionSource.positionInformation.isValid
           && positionSource.positionInformation.latitudeValid
           && positionSource.positionInformation.longitudeValid;
-        if (jumpToPosition && positionSource.projectedPosition.x) {
+        if (jumpToPosition && mainWindow.sungsanGnssFresh && Number.isFinite(positionSource.projectedPosition.x) && Number.isFinite(positionSource.projectedPosition.y)) {
           jumpToPosition = false;
           gnssButton.jumpToLocation();
         }
+      }
+    }
+
+    onPositionInformationChanged: {
+      if (active) {
         bearingTrueNorth = PositioningUtils.bearingTrueNorth(positionSource.projectedPosition, mapCanvas.mapSettings.destinationCrs);
         if (gnssButton.followActive) {
           if (stateMachine.state === '3d') {
@@ -519,6 +524,13 @@ ApplicationWindow {
       // Never carry a cached coordinate across a phone/external switch.
       mainWindow.sungsanLastGnssReceiptMs = 0;
       mainWindow.sungsanGnssFresh = false;
+    }
+
+    onActiveChanged: {
+      if (!active) {
+        mainWindow.sungsanLastGnssReceiptMs = 0;
+        mainWindow.sungsanGnssFresh = false;
+      }
     }
 
     onBackgroundModeChanged: {
@@ -598,6 +610,7 @@ ApplicationWindow {
         // Use local receipt time for both Android locations and external NMEA.
         // Receiver UTC values can legitimately be incomplete or offset.
         mainWindow.sungsanGnssFresh = positionSource.active
+          && positionSource.positionInformation.isValid
           && positionSource.positionInformation.latitudeValid
           && positionSource.positionInformation.longitudeValid
           && Number.isFinite(mainWindow.sungsanLastGnssReceiptMs)
@@ -1158,7 +1171,7 @@ ApplicationWindow {
           if (mainWindow.sungsanExistingFeatureEditPending) {
             let activeLayer = dashBoard.activeLayer;
             const featureIds = [];
-            if (activeLayer) {
+            if (activeLayer && dashBoard.canEditLayerAttributes(activeLayer)) {
               for (let i = 0; i < featureListForm.model.count; ++i) {
                 const resultIndex = featureListForm.model.index(i, 0);
                 const resultLayer = featureListForm.model.data(resultIndex, MultiFeatureListModel.LayerRole);
@@ -3769,50 +3782,57 @@ ApplicationWindow {
         return false;
       for (let i = 0; i < layerTree.rowCount(); ++i) {
         const index = layerTree.index(i, 0);
-        if (layerTree.data(index, FlatLayerTreeModel.VectorLayerPointer) === layer)
-          return layerTree.data(index, FlatLayerTreeModel.AttributeEditingLocked) === false;
+        if (layerTree.data(index, FlatLayerTreeModel.Type) !== FlatLayerTreeModel.Layer)
+          continue;
+        const vectorLayer = layerTree.data(index, FlatLayerTreeModel.VectorLayerPointer);
+        if (vectorLayer && vectorLayer.id === layer.id)
+          return layerTree.data(index, FlatLayerTreeModel.ReadOnly) === false
+              && layerTree.data(index, FlatLayerTreeModel.AttributeEditingLocked) === false;
       }
       return false;
     }
 
     function ensureEditableLayerSelected(requireFeatureAddition) {
       const additionRequired = requireFeatureAddition === true;
-      if (!(additionRequired ? (projectInfo.editRights || projectInfo.insertRights) : projectInfo.editRights))
+      if (!(additionRequired ? projectInfo.editRights || projectInfo.insertRights : projectInfo.editRights))
         return { "ok": false, "selectionRequired": false, "candidateCount": 0 };
       var editableLayers = [];
       var fieldObjectLayers = [];
       var activeLayerIsEditable = false;
       for (var i = 0; i < layerTree.rowCount(); i++) {
         var index = layerTree.index(i, 0);
+        // A symbol row points to its parent vector layer but has no editing roles.
+        if (layerTree.data(index, FlatLayerTreeModel.Type) !== FlatLayerTreeModel.Layer)
+          continue;
         var vectorLayer = layerTree.data(index, FlatLayerTreeModel.VectorLayerPointer);
         var geometryType = vectorLayer ? vectorLayer.geometryType() : Qgis.GeometryType.Null;
         var supportedGeometry = geometryType === Qgis.GeometryType.Point || geometryType === Qgis.GeometryType.Line || geometryType === Qgis.GeometryType.Polygon;
-        var layerIsEditable = layerTree.data(index, FlatLayerTreeModel.Type) === FlatLayerTreeModel.Layer
-            && vectorLayer != null
+        var layerIsEditable = vectorLayer != null
             && supportedGeometry
             && layerTree.data(index, FlatLayerTreeModel.ReadOnly) === false
             && (additionRequired
                 ? layerTree.data(index, FlatLayerTreeModel.FeatureAdditionLocked) === false
                 : layerTree.data(index, FlatLayerTreeModel.AttributeEditingLocked) === false);
-        if (layerIsEditable) {
+        if (layerIsEditable && editableLayers.indexOf(vectorLayer) === -1) {
           editableLayers.push(vectorLayer);
-          const name = String(vectorLayer.name || "");
-          const defaultObjectNames = ["현장객체", "성산_현장객체", "성산 현장 객체", "성산 현장객체", "메타_현장객체", "메타이엔지_현장객체"];
-          if (vectorLayer.customProperty("kr.co.metaengi.mobilegis/fieldObjects") === true
-              || vectorLayer.customProperty("kr.co.sungsan.mobilegis/fieldObjects") === true
-              || (geometryType === Qgis.GeometryType.Point && defaultObjectNames.indexOf(name) !== -1))
+          if (geometryType === Qgis.GeometryType.Point && sungsanRequiresManagedPhotos(vectorLayer))
             fieldObjectLayers.push(vectorLayer);
         }
-        if (activeLayer != null && activeLayer === vectorLayer) {
+        if (activeLayer && vectorLayer && activeLayer.id === vectorLayer.id) {
           activeLayerIsEditable = layerIsEditable;
         }
       }
 
-      // Keep an editable user selection. Otherwise prefer the one designated
-      // field-object layer over background CAD layers, with the same locks.
+      // Never silently switch away from a valid user-selected layer. When no
+      // valid layer is selected, automatic selection is only safe if there is
+      // exactly one candidate; otherwise the surveyor must choose explicitly.
       if (activeLayerIsEditable) {
         return { "ok": true, "selectionRequired": false, "candidateCount": editableLayers.length };
       }
+      if (activeLayer && editableLayers.length > 0) {
+        return { "ok": false, "selectionRequired": true, "candidateCount": editableLayers.length };
+      }
+      // Do not redirect an explicit selection, including a locked one.
       if (fieldObjectLayers.length === 1) {
         activeLayer = fieldObjectLayers[0];
         projectInfo.activeLayer = activeLayer;
@@ -3834,6 +3854,8 @@ ApplicationWindow {
   }
 
   function openWelcomeScreen() {
+    mainWindow.sungsanExistingFeatureEditPending = false;
+    featureListForm.editExistingAfterSelection = false;
     mainMenu.close();
     dashBoard.close();
     welcomeScreen.visible = true;
@@ -3855,7 +3877,7 @@ ApplicationWindow {
     if (!layerSelection.ok) {
       if (layerSelection.selectionRequired) {
         dashBoard.open();
-        displayToast("편집 가능한 조사 레이어가 여러 개입니다. 사용할 레이어를 선택한 뒤 다시 눌러 주세요.", "warning");
+        displayToast("‘레이어’에서 이 작업에 사용할 편집 가능한 조사 레이어를 선택해 주세요.", "warning");
       } else {
         displayToast(requireFeatureAddition === true ? "객체를 추가할 수 있는 포인트·선·면 레이어가 없습니다." : "속성을 수정할 수 있는 포인트·선·면 레이어가 없습니다.", "warning");
       }
@@ -3866,12 +3888,18 @@ ApplicationWindow {
       return false;
     }
     if (qgisProject.fileName) {
-      mainWindow.sungsanPrepareFieldPhotoLayer(dashBoard.activeLayer, true);
+      const preparation = mainWindow.sungsanPrepareFieldPhotoLayer(dashBoard.activeLayer, true);
+      if (preparation && preparation.requiresManagedPhotos && !preparation.prepared)
+        return false;
     } else {
       displayToast("조사는 시작할 수 있지만 사진을 상대경로로 저장하려면 프로젝트를 먼저 저장해 주세요.", "warning");
     }
     changeMode("digitize");
     return stateMachine.state === "digitize";
+  }
+
+  function sungsanRequiresManagedPhotos(layer) {
+    return appIsSungsan && sungsanSurveyBridge.isDefaultFieldLayer(qgisProject, layer);
   }
 
   function sungsanPrepareFieldPhotoLayer(layer, showWarnings) {
@@ -3892,7 +3920,9 @@ ApplicationWindow {
         displayToast(preparation.error, "warning");
       }
     } else if (preparation && preparation.warning && showWarnings) {
-      displayToast(preparation.warning, "warning");
+      displayToast(preparation.requiresManagedPhotos && !preparation.prepared
+                  ? "현장사진 4칸을 준비하지 못했습니다. 레이어의 편집 권한과 저장 상태를 확인한 뒤 다시 시도해 주세요."
+                  : preparation.warning, "warning");
     }
     return preparation;
   }
@@ -3948,10 +3978,17 @@ ApplicationWindow {
     // active receiver could obtain its first fix later without revealing it.
     positionSource.jumpToPosition = true;
 
+    if (mainWindow.sungsanPositionSwitchPending) {
+      sungsanPositionDeviceSwitchTimer.stop();
+      sungsanPositionDeviceActivateTimer.stop();
+      mainWindow.sungsanPositionSwitchPending = false;
+    }
     if (positioningSettings.positioningDevice !== targetDevice) {
       // Release the old receiver before changing its ID. This prevents the
       // outgoing and incoming Bluetooth sockets from overlapping.
       mainWindow.sungsanPositionSwitchPending = true;
+      mainWindow.sungsanGnssFresh = false;
+      mainWindow.sungsanLastGnssReceiptMs = 0;
       mainWindow.sungsanPendingPositioningDevice = targetDevice;
       mainWindow.sungsanPendingPositioningDeviceName = targetName;
       positioningSettings.positioningActivated = false;
@@ -3969,7 +4006,7 @@ ApplicationWindow {
       } else {
         displayToast("선택한 위치 장치의 첫 FIX를 기다립니다.", "info");
       }
-    } else if (positionSource.projectedPosition.x) {
+    } else if (Number.isFinite(positionSource.projectedPosition.x) && Number.isFinite(positionSource.projectedPosition.y)) {
       positionSource.jumpToPosition = false;
       gnssButton.jumpToLocation();
     } else {
@@ -4167,7 +4204,7 @@ ApplicationWindow {
       return;
     }
     const preferredLayer = dashBoard.activeLayer && dashBoard.activeLayer.geometryType() === Qgis.GeometryType.Point ? dashBoard.activeLayer : null;
-    const result = sungsanSurveyBridge.importLandStarFile(filePath, qgisProject, preferredLayer);
+    const result = sungsanSurveyBridge.importLandStarFile(filePath, qgisProject, preferredLayer, projectInfo.insertRights || projectInfo.editRights, projectInfo.editRights);
     if (!result || !result.ok) {
       // The pending slot exists only to bridge a cold-start share until a
       // project is open.  Once an import was attempted, clear it even on
@@ -5325,7 +5362,11 @@ ApplicationWindow {
         }
         break;
       case Qt.Key_VolumeUp:
-        if (!geometryEditorsToolbar.canvasClicked(coordinateLocator.currentCoordinate)) {
+        if (!digitizingToolbar.checkAccuracyRequirement()) {
+          return;
+        }
+        if (!geometryEditorsToolbar.canvasClicked(coordinateLocator.currentCoordinate)
+            && (stateMachine.state !== "digitize" || digitizingToolbar.geometryRequested || digitizingToolbar.digitizingAllowed)) {
           digitizingToolbar.triggerAddVertex();
         }
         break;
@@ -5348,7 +5389,10 @@ ApplicationWindow {
       if (path !== '') {
         if (FileUtils.fileExists(path)) {
           // A project or dataset path is provided, load it
-          iface.loadFile(path);
+          if (!iface.loadFile(path)) {
+            displayToast("파일을 열 수 없습니다. 프로젝트 ZIP과 내부 프로젝트 파일을 확인해 주세요.", "error");
+            return;
+          }
           welcomeScreen.model.removeRecentProject(originalUrl);
           welcomeScreen.model.reloadModel();
         } else {
@@ -5393,6 +5437,8 @@ ApplicationWindow {
       busyOverlay.state = "hidden";
       dashBoard.layerTree.unfreeze(true);
       if (path === '') {
+        qfieldAuthRequestHandler.isProjectLoading = false;
+        messageLogModel.unsuppress({"WFS": [], "WMS": [], "PostGIS": []});
         projectInfo.filePath = '';
         welcomeScreen.visible = true;
         welcomeScreen.focus = true;
@@ -5955,12 +6001,17 @@ ApplicationWindow {
       if (!mainWindow.sungsanStartSurvey(true)) {
         return;
       }
+      const targetLayer = dashBoard.activeLayer;
       // A point is complete as soon as its one coordinate is captured.  Let
       // QField confirm it immediately so the attribute form opens without a
       // redundant vertex/geometry-complete step.  Line and polygon layers
       // keep the explicit multi-vertex controls below.
       Qt.callLater(function () {
-        if (stateMachine.state !== "digitize" || !dashBoard.activeLayer || !digitizingToolbar.digitizingAllowed) {
+        if (stateMachine.state !== "digitize" || !targetLayer || dashBoard.activeLayer !== targetLayer || !digitizingToolbar.digitizingAllowed) {
+          return;
+        }
+        if (mainWindow.sungsanPositionSwitchPending || (positionSource.active && coordinateLocator.positionLocked && !mainWindow.sungsanGnssFresh)) {
+          displayToast("위치 장치의 새 좌표를 받은 뒤 지점을 추가해 주세요.", "warning");
           return;
         }
         if (dashBoard.activeLayer.geometryType() === Qgis.GeometryType.Point) {
@@ -5977,11 +6028,22 @@ ApplicationWindow {
         displayToast("기존 객체 선택을 취소했습니다.");
         return;
       }
+      // A focused identify result is already an explicit feature selection,
+      // even when the dashboard still points at an empty default survey layer.
+      const focusedIndex = featureListForm.selection.focusedItem;
+      if (focusedIndex >= 0 && focusedIndex < featureListForm.model.count) {
+        const modelIndex = featureListForm.model.index(focusedIndex, 0);
+        const selectedLayer = featureListForm.model.data(modelIndex, MultiFeatureListModel.LayerRole);
+        if (selectedLayer !== dashBoard.activeLayer && dashBoard.canEditLayerAttributes(selectedLayer)) {
+          dashBoard.activeLayer = selectedLayer;
+          mainWindow.sungsanPrepareFieldPhotoLayer(selectedLayer, true);
+        }
+      }
       if (!dashBoard.activeLayer || !(dashBoard.activeLayer.geometryType() === Qgis.GeometryType.Point || dashBoard.activeLayer.geometryType() === Qgis.GeometryType.Line || dashBoard.activeLayer.geometryType() === Qgis.GeometryType.Polygon)) {
         displayToast("먼저 수정할 포인트·선·면 레이어를 선택해 주세요.", "warning");
         return;
       }
-      if (dashBoard.activeLayer.readOnly || !projectInfo.editRights) {
+      if (!dashBoard.canEditLayerAttributes(dashBoard.activeLayer)) {
         displayToast("이 레이어는 속성을 수정할 수 없습니다.", "warning");
         return;
       }
@@ -6008,6 +6070,10 @@ ApplicationWindow {
     }
 
     onAddVertexRequested: {
+      if (mainWindow.sungsanPositionSwitchPending) {
+        displayToast("위치 장치 전환 후 꼭짓점을 추가해 주세요.", "warning");
+        return;
+      }
       if (positionSource.active && coordinateLocator.positionLocked && !mainWindow.sungsanGnssFresh) {
         displayToast("GNSS 수신이 끊겨 이전 좌표가 남아 있습니다. FIX가 다시 들어온 뒤 꼭짓점을 추가해 주세요.", "warning");
         return;

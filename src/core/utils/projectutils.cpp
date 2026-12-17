@@ -20,6 +20,8 @@
 #include "fileutils.h"
 #include "positioningutils.h"
 #include "projectutils.h"
+#include "sungsansurveybridge.h"
+#include <qgserror.h>
 
 #include <qgsattributeeditorcontainer.h>
 #include <qgsattributeeditorfield.h>
@@ -452,8 +454,12 @@ QString ProjectUtils::createProject( const QVariantMap &options, const GnssPosit
     createdProjectDir = QStringLiteral( "%1_%2" ).arg( createdProjectsDir.filePath( QStringLiteral( "%1/%2/%3" ).arg( safeRegion, safeSite, QStringLiteral( "%1_%2" ).arg( safeDate, safeSite ) ) ), QString::number( uniqueSuffix++ ) );
   }
   createdProjectDir = QDir::cleanPath( createdProjectDir );
-  createdProjectsDir.mkpath( createdProjectDir );
-  const QString projectFilepath = QStringLiteral( "%1/%2.qgz" ).arg( createdProjectDir, projectFilename );
+  if ( !createdProjectsDir.mkpath( createdProjectDir ) )
+  {
+    qWarning() << "Cannot create project folder" << createdProjectDir;
+    return QString();
+  }
+  QString projectFilepath = QStringLiteral( "%1/%2.qgz" ).arg( createdProjectDir, projectFilename );
 
   QList<QgsMapLayer *> createdProjectLayers;
   QgsProject *createdProject = new QgsProject();
@@ -474,6 +480,7 @@ QString ProjectUtils::createProject( const QVariantMap &options, const GnssPosit
 
   if ( sungsanFieldTemplate )
   {
+    createdProject->setFilePathStorage( Qgis::FilePathType::Relative );
     createdProject->writeEntry( QStringLiteral( "MetaEngiMobileGIS" ), QStringLiteral( "/fieldPackage" ), QStringLiteral( "kr.co.metaengi.mobilegis.field-package/1" ) );
     createdProject->writeEntry( QStringLiteral( "MetaEngiMobileGIS" ), QStringLiteral( "/template" ), QStringLiteral( "field-landstar" ) );
     // A newly created generic project cannot know the coordinate system used
@@ -517,6 +524,7 @@ QString ProjectUtils::createProject( const QVariantMap &options, const GnssPosit
     sungsanFieldObjectsLayer = new QgsVectorLayer( objectUri, QStringLiteral( "현장객체" ) );
     if ( !sungsanFieldObjectsLayer->isValid() )
     {
+      qWarning() << "Cannot open new field layer" << sungsanFieldObjectsLayer->error().summary();
       delete sungsanFieldObjectsLayer;
       delete createdProject;
       return QString();
@@ -640,32 +648,7 @@ QString ProjectUtils::createProject( const QVariantMap &options, const GnssPosit
     sungsanFieldObjectsLayer->setCustomProperty( QStringLiteral( "QFieldSync/action" ), QStringLiteral( "offline" ) );
     LayerUtils::setDefaultRenderer( sungsanFieldObjectsLayer, nullptr, QString(), QStringLiteral( "color" ) );
 
-    QgsEditFormConfig objectFormConfig = sungsanFieldObjectsLayer->editFormConfig();
-    objectFormConfig.clearTabs();
-    objectFormConfig.setLayout( Qgis::AttributeFormLayout::DragAndDrop );
-    QgsAttributeEditorContainer *objectFormRoot = objectFormConfig.invisibleRootContainer();
-    const int nameFieldIndex = sungsanFieldObjectsLayer->fields().indexOf( QStringLiteral( "name" ) );
-    objectFormRoot->addChildElement( new QgsAttributeEditorField( QStringLiteral( "name" ), nameFieldIndex, objectFormRoot ) );
-
-    QgsAttributeEditorContainer *photoContainer = new QgsAttributeEditorContainer( QStringLiteral( "현장사진" ), objectFormRoot );
-    for ( const QString &fieldName : fixedPhotoFields )
-    {
-      const int fieldIndex = sungsanFieldObjectsLayer->fields().indexOf( fieldName );
-      photoContainer->addChildElement( new QgsAttributeEditorField( fieldName, fieldIndex, photoContainer ) );
-    }
-    objectFormRoot->addChildElement( photoContainer );
-
-    const QStringList orderedObjectFields = {
-      QStringLiteral( "category" ), QStringLiteral( "memo" ), QStringLiteral( "color" ),
-      QStringLiteral( "surveyed_at" ),
-      QStringLiteral( "source_device" ), QStringLiteral( "created_at" ) };
-    for ( const QString &fieldName : orderedObjectFields )
-    {
-      const int fieldIndex = sungsanFieldObjectsLayer->fields().indexOf( fieldName );
-      if ( fieldIndex >= 0 )
-        objectFormRoot->addChildElement( new QgsAttributeEditorField( fieldName, fieldIndex, objectFormRoot ) );
-    }
-    sungsanFieldObjectsLayer->setEditFormConfig( objectFormConfig );
+    SungsanSurveyBridge::setDefaultFieldForm( sungsanFieldObjectsLayer, fixedPhotoFields );
 
     QDir( createdProjectDir ).mkpath( QStringLiteral( "images/메타이엔지_현장객체" ) );
 
@@ -1158,7 +1141,21 @@ QString ProjectUtils::createProject( const QVariantMap &options, const GnssPosit
     }
   } );
 
-  const bool written = createdProject->write( projectFilepath );
+  bool written = createdProject->write( projectFilepath );
+  if ( !written )
+  {
+    qWarning() << "Cannot write project archive" << createdProject->error();
+    // This template is a new project. A plain QGIS document in the same
+    // folder uses the same relative layer/attachment paths. Never create
+    // two project files when the archive writer produced a partial result.
+    if ( sungsanFieldTemplate && !QFileInfo::exists( projectFilepath ) )
+    {
+      projectFilepath = QDir( createdProjectDir ).filePath( projectFilename + QStringLiteral( ".qgs" ) );
+      written = createdProject->write( projectFilepath );
+      if ( !written )
+        qWarning() << "Cannot write field project document" << createdProject->error();
+    }
+  }
   createdProject->clear();
   createdProject->deleteLater();
 

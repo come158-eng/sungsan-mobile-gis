@@ -29,14 +29,17 @@ project_utils = (root / 'src/core/utils/projectutils.cpp').read_text(encoding='u
 schema = project_utils.split('QgsFields objectFields;', 1)[1].split('QgsVectorFileWriter::SaveVectorOptions', 1)[0]
 for name in ('gps_accuracy_m', 'landstar_id', 'landstar_code', 'northing', 'easting', 'elevation', 'fix_status'):
     assert '"' + name + '"' not in schema
-assert 'compactFieldFormV2' in bridge and '!removedSurveyFields.contains( name )' in bridge
+assert 'compactFieldFormV2' in bridge and '!hiddenSurveyFields.contains( name )' in bridge
 assert app.count('overlayFeatureFormDrawer.featureModel.stampFieldSurveyTime();') == 2
 feature_model = (root / 'src/core/featuremodel.cpp').read_text(encoding='utf-8')
 assert 'FID_IS_NULL( mFeature.id() ) || FID_IS_NEW( mFeature.id() )' in feature_model
 camera = (root / 'src/qml/QFieldCamera.qml').read_text(encoding='utf-8')
-assert "'/DCIM/capture_'" in camera and 'currentPath = UrlUtils.toLocalFile(String(path))' in camera
+assert 'FileUtils.fieldCameraCapturePath()' in camera and 'currentPath = savedPath' in camera
+assert 'UrlUtils.toLocalFile(path)' in camera and 'captureToFile(targetPath)' in camera
 assert "captureToFile(qgisProject.homePath + '/DCIM/');" not in camera
 photos = (root / 'src/qml/editorwidgets/ExternalResource.qml').read_text(encoding='utf-8')
-assert 'storageResult.error' in photos and 'FileUtils.storeCameraPhoto' in photos
-assert photos.index('if (!commitSungsanManagedPhoto(filepath))') < photos.index('platformUtilities.publishImageToGallery(finalPhotoPath, finalPhotoName)')
+assert 'result.error' in photos and 'FileUtils.storeCapturedPhoto' in photos
+assert photos.index('if (!commitSungsanManagedPhoto(result.relativePath))') < photos.index('platformUtilities.publishImageToGallery(finalPhotoPath, finalPhotoName)')
+assert 'instrumentField < 0 && existing.attribute( sourceField )' in bridge
+assert 'hasBasicPhotoTab( layer, photos, legacyTime )' in bridge
 print('PASS: common names, compact form, preserved relations, edit/add separation, safe visible X')

@@ -1,4 +1,4 @@
-// Modified for Sungsan Mobile GIS by Sungsan on 2026-08-11.
+// Modified for Meta Engineering GIS by Sungsan on 2026-08-11.
 /***************************************************************************
  fileutils.cpp
 
@@ -16,6 +16,8 @@
  ***************************************************************************/
 
 #include "fileutils.h"
+#include "managedphotostore.h"
+#include "projectarchive.h"
 #include "gnsspositioninformation.h"
 #include "platforms/platformutilities.h"
 #include "qfield.h"
@@ -33,7 +35,6 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QSaveFile>
-#include <QUrl>
 #include <QStandardPaths>
 #include <qgis.h>
 #include <qgsapplication.h>
@@ -96,7 +97,7 @@ QString FileUtils::fileSuffix( const QString &filePath )
 
 bool FileUtils::fileExists( const QString &filePath )
 {
-  QFileInfo fileInfo( filePath );
+  QFileInfo fileInfo( ManagedPhotoStore::localPath( filePath ) );
   return ( fileInfo.exists() && fileInfo.isFile() );
 }
 
@@ -361,7 +362,10 @@ void FileUtils::restrictImageSize( const QString &imagePath, int maximumWidthHei
     QImage scaledImage = img.width() > img.height()
                            ? img.scaledToWidth( maximumWidthHeight, Qt::SmoothTransformation )
                            : img.scaledToHeight( maximumWidthHeight, Qt::SmoothTransformation );
-    scaledImage.save( imagePath, nullptr, 90 );
+    QSaveFile output( imagePath );
+    const QByteArray format = QFileInfo( imagePath ).suffix().toLatin1();
+    if ( !output.open( QIODevice::WriteOnly ) || !scaledImage.save( &output, format.constData(), 90 ) || !output.commit() )
+      return;
 
     for ( const QString &key : metadata.keys() )
     {
@@ -600,81 +604,11 @@ bool FileUtils::addImageNameBoard( const QString &imagePath, const QString &phot
 
 bool FileUtils::isWithinProjectDirectory( const QString &filePath )
 {
-  // Get the project instance
-  QgsProject *project = QgsProject::instance();
-  if ( !project || project->fileName().isEmpty() )
+  const QgsProject *project = QgsProject::instance();
+  if ( !project || filePath.isEmpty() )
     return false;
-
-  QFileInfo projectFileInfo( project->fileName() );
-  if ( !projectFileInfo.exists() )
-    return false;
-
-  // Get the canonical path for the project directory
-  QString projectDirCanonical = QFileInfo( projectFileInfo.dir().absolutePath() ).canonicalFilePath();
-  if ( projectDirCanonical.isEmpty() )
-  {
-    // Fallback to absolutePath() if canonicalFilePath() is empty
-    projectDirCanonical = QFileInfo( projectFileInfo.dir().absolutePath() ).absoluteFilePath();
-    if ( projectDirCanonical.isEmpty() )
-      return false;
-  }
-
-  // Get target file info and its canonical path
-  QFileInfo targetInfo( filePath );
-  QString targetCanonical;
-
-  if ( targetInfo.exists() || targetInfo.isSymLink() )
-  {
-    targetCanonical = targetInfo.canonicalFilePath();
-    if ( targetCanonical.isEmpty() )
-    {
-      targetCanonical = targetInfo.absoluteFilePath();
-    }
-  }
-  else
-  {
-    // Walk up the directory tree until we find an existing parent
-    QDir dir = targetInfo.dir();
-    QStringList pendingSegments;
-
-    while ( !dir.exists() && dir.cdUp() )
-    {
-      pendingSegments.prepend( QFileInfo( dir.path() ).fileName() );
-    }
-
-    QString existingCanonical = QFileInfo( dir.path() ).canonicalFilePath();
-    if ( existingCanonical.isEmpty() )
-    {
-      existingCanonical = QFileInfo( dir.path() ).absoluteFilePath();
-      if ( existingCanonical.isEmpty() )
-        return false;
-    }
-
-    // Rebuild the target path from existing directories
-    QDir rebuiltDir( existingCanonical );
-    for ( const QString &segment : pendingSegments )
-    {
-      //cppcheck-suppress ignoredReturnValue
-      ( void ) rebuiltDir.cd( segment );
-    }
-
-    targetCanonical = rebuiltDir.absoluteFilePath( targetInfo.fileName() );
-  }
-
-  // Normalize path separators
-  projectDirCanonical = QDir::fromNativeSeparators( projectDirCanonical );
-  targetCanonical = QDir::fromNativeSeparators( targetCanonical );
-
-  // Normalize paths for Windows (case-insensitive check)
-#ifdef Q_OS_WIN
-  projectDirCanonical = projectDirCanonical.toLower();
-  targetCanonical = targetCanonical.toLower();
-#endif
-
-  // Check if the target path is equal to or within the project directory
-  bool result = targetCanonical == projectDirCanonical || targetCanonical.startsWith( projectDirCanonical + "/" );
-
-  return result;
+  const QFileInfo projectFile( ManagedPhotoStore::localPath( project->fileName() ) );
+  return projectFile.isFile() && ManagedPhotoStore::inside( projectFile.absolutePath(), ManagedPhotoStore::localPath( filePath ) );
 }
 
 QByteArray FileUtils::readFileContent( const QString &filePath )
@@ -755,73 +689,72 @@ bool FileUtils::writeFileContent( const QString &filePath, const QByteArray &con
   }
 }
 
-bool FileUtils::replaceFileSafely( const QString &sourceFilePath, const QString &destinationFilePath )
+static QVariantMap storeProjectPhoto( const QString &sourceFilePath, const QString &destinationFilePath, ManagedPhotoStore::WriteMode mode )
 {
-  return storeCameraPhoto( sourceFilePath, destinationFilePath ).value( QStringLiteral( "ok" ) ).toBool();
+  QgsProject *project = QgsProject::instance();
+  const QString projectPath = project ? ManagedPhotoStore::localPath( project->fileName() ) : QString();
+  if ( projectPath.isEmpty() || !QFileInfo::exists( projectPath ) )
+    return { { QStringLiteral( "ok" ), false }, { QStringLiteral( "code" ), QStringLiteral( "project" ) },
+             { QStringLiteral( "error" ), QStringLiteral( "먼저 프로젝트 파일을 저장한 뒤 사진을 촬영해 주세요." ) } };
+  const QVariantMap result = ManagedPhotoStore::save( sourceFilePath, destinationFilePath, QFileInfo( projectPath ).absolutePath(), mode );
+  if ( !result.value( QStringLiteral( "ok" ) ).toBool() )
+    QgsMessageLog::logMessage( QStringLiteral( "Photo save [%1]: %2" ).arg( result.value( QStringLiteral( "code" ) ).toString(), result.value( QStringLiteral( "error" ) ).toString() ), QStringLiteral( "Field photos" ), Qgis::MessageLevel::Warning );
+  return result;
 }
 
-QVariantMap FileUtils::storeCameraPhoto( const QString &sourcePath, const QString &destinationPath )
+QString FileUtils::resolveAttachmentPath( const QString &base, const QString &path )
 {
-  const auto localPath = []( const QString &path ) {
-    const QUrl url( path );
-    return QDir::cleanPath( url.isLocalFile() ? url.toLocalFile() : path );
-  };
-  const QString sourceFilePath = localPath( sourcePath );
-  const QString destinationFilePath = localPath( destinationPath );
-  const auto failure = []( const QString &message ) {
-    QgsMessageLog::logMessage( message, QStringLiteral( "Field photos" ), Qgis::MessageLevel::Warning );
-    return QVariantMap{ { QStringLiteral( "ok" ), false }, { QStringLiteral( "error" ), message } };
-  };
-  const QFileInfo sourceInfo( sourceFilePath );
-  const QFileInfo destinationInfo( destinationFilePath );
-  if ( !sourceInfo.exists() || !sourceInfo.isFile() || sourceInfo.size() <= 0 )
-    return failure( QObject::tr( "촬영한 임시 사진 파일을 읽을 수 없습니다. 사진 촬영을 다시 시도해 주세요." ) );
-  if ( destinationPath.trimmed().isEmpty() || !isWithinProjectDirectory( destinationFilePath ) )
-    return failure( QObject::tr( "사진 저장 경로가 프로젝트 폴더 안에 있지 않습니다. 프로젝트를 저장한 뒤 다시 촬영해 주세요." ) );
+  const QString root = ManagedPhotoStore::localPath( base ).replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) );
+  const QString name = ManagedPhotoStore::localPath( path ).replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) );
+  if ( root.isEmpty() && name.isEmpty() )
+    return QString();
+  return QDir::cleanPath( QDir( root ).filePath( name ) );
+}
 
-  if ( QDir::cleanPath( sourceInfo.absoluteFilePath() ).compare(
-         QDir::cleanPath( destinationInfo.absoluteFilePath() ),
-#ifdef Q_OS_WIN
-         Qt::CaseInsensitive
-#else
-         Qt::CaseSensitive
-#endif
-         ) == 0 )
-    return QVariantMap{ { QStringLiteral( "ok" ), true }, { QStringLiteral( "path" ), destinationFilePath } };
+QString FileUtils::resolveManagedPhotoPath( const QString &widgetRoot, const QString &projectHome, const QString &value )
+{
+  const QString configured = resolveAttachmentPath( widgetRoot, value );
+  if ( fileExists( configured ) || projectHome.isEmpty() || !value.startsWith( QStringLiteral( "images/" ) )
+       || value.contains( QLatin1Char( '\\' ) ) || value.contains( QLatin1Char( ':' ) ) || QDir::cleanPath( value ) != value )
+    return configured;
 
-  QDir destinationDirectory( destinationInfo.absolutePath() );
-  if ( !destinationDirectory.mkpath( QStringLiteral( "." ) ) || !isWithinProjectDirectory( destinationFilePath ) )
-    return failure( QObject::tr( "프로젝트 사진 폴더를 만들 수 없습니다. 저장 공간과 폴더 접근 권한을 확인해 주세요." ) );
+  const QString home = QFileInfo( ManagedPhotoStore::localPath( projectHome ) ).canonicalFilePath();
+  const QFileInfo legacy( QDir( home ).filePath( value ) );
+  if ( home.isEmpty() || !legacy.isFile() )
+    return configured;
+  const QString relative = QDir( home ).relativeFilePath( legacy.canonicalFilePath() );
+  if ( QDir::isAbsolutePath( relative ) || relative == QStringLiteral( ".." ) || relative.startsWith( QStringLiteral( "../" ) ) )
+    return configured;
+  return legacy.absoluteFilePath();
+}
 
-  QFile sourceFile( sourceFilePath );
-  if ( !sourceFile.open( QIODevice::ReadOnly ) )
-    return failure( QObject::tr( "촬영 사진을 열지 못했습니다: %1" ).arg( sourceFile.errorString() ) );
-  const qint64 expectedSize = sourceFile.size();
-  QSaveFile destinationFile( destinationFilePath );
-  if ( !destinationFile.open( QIODevice::WriteOnly ) )
-    return failure( QObject::tr( "프로젝트 사진 파일을 만들지 못했습니다: %1" ).arg( destinationFile.errorString() ) );
+QString FileUtils::fieldCameraCapturePath()
+{
+  const QString cache = QStandardPaths::writableLocation( QStandardPaths::CacheLocation );
+  if ( cache.isEmpty() )
+    return QString();
+  const QDir folder( QDir( cache ).filePath( QStringLiteral( "field-captures" ) ) );
+  if ( !folder.mkpath( QStringLiteral( "." ) ) )
+    return QString();
+  return folder.filePath( QUuid::createUuid().toString( QUuid::WithoutBraces ) + QStringLiteral( ".jpg" ) );
+}
 
-  QByteArray buffer( 64 * 1024, '\0' );
-  qint64 totalWritten = 0;
-  while ( !sourceFile.atEnd() )
-  {
-    const qint64 bytesRead = sourceFile.read( buffer.data(), buffer.size() );
-    if ( bytesRead <= 0 || destinationFile.write( buffer.constData(), bytesRead ) != bytesRead )
-    {
-      destinationFile.cancelWriting();
-      return failure( QObject::tr( "사진 복사 중 오류가 발생했습니다. 기존 사진은 유지됩니다." ) );
-    }
-    totalWritten += bytesRead;
-  }
-  sourceFile.close();
-  if ( totalWritten != expectedSize || !destinationFile.commit() )
-    return failure( QObject::tr( "사진 저장을 완료하지 못했습니다: %1" ).arg( destinationFile.errorString() ) );
-  const QFileInfo committedInfo( destinationFilePath );
-  if ( !committedInfo.exists() || !committedInfo.isFile() || committedInfo.size() != expectedSize )
-    return failure( QObject::tr( "저장된 사진 파일의 크기를 확인하지 못했습니다." ) );
-  if ( !QFile::remove( sourceFilePath ) )
-    QgsMessageLog::logMessage( QObject::tr( "The replacement was saved, but the temporary camera file could not be removed: %1" ).arg( sourceFilePath ), QString(), Qgis::MessageLevel::Warning );
-  return QVariantMap{ { QStringLiteral( "ok" ), true }, { QStringLiteral( "path" ), destinationFilePath } };
+QVariantMap FileUtils::storeCapturedPhoto( const QString &sourceFilePath, const QString &baseDirectory, const QString &relativeName )
+{
+  const QDir base( ManagedPhotoStore::localPath( baseDirectory ) );
+  const QString relative = QDir::cleanPath( relativeName );
+  if ( baseDirectory.isEmpty() || !base.isAbsolute() || relative.isEmpty() || relative == QStringLiteral( "." )
+       || relative == QStringLiteral( ".." ) || relative.startsWith( QStringLiteral( "../" ) ) || QDir::isAbsolutePath( relative ) )
+    return { { QStringLiteral( "ok" ), false }, { QStringLiteral( "error" ), QStringLiteral( "프로젝트의 상대 사진 경로를 확인할 수 없습니다." ) } };
+  QVariantMap result = storeProjectPhoto( sourceFilePath, base.filePath( relative ), ManagedPhotoStore::WriteMode::NewAttachment );
+  if ( result.value( QStringLiteral( "ok" ) ).toBool() )
+    result.insert( QStringLiteral( "relativePath" ), base.relativeFilePath( result.value( QStringLiteral( "path" ) ).toString() ) );
+  return result;
+}
+
+bool FileUtils::replaceFileSafely( const QString &sourceFilePath, const QString &destinationFilePath )
+{
+  return storeProjectPhoto( sourceFilePath, destinationFilePath, ManagedPhotoStore::WriteMode::Replace ).value( QStringLiteral( "ok" ) ).toBool();
 }
 
 QVariantMap FileUtils::getFileInfo( const QString &filePath, bool fetchContent )
@@ -911,111 +844,10 @@ QVariantMap FileUtils::getFileInfo( const QString &filePath, bool fetchContent )
 
 bool FileUtils::unzip( const QString &zipFilename, const QString &dir, QStringList &files, bool checkConsistency )
 {
-  files.clear();
-
-  if ( !QFileInfo::exists( zipFilename ) )
-  {
-    QgsMessageLog::logMessage( QObject::tr( "Error zip file does not exist: '%1'" ).arg( zipFilename ) );
-    return false;
-  }
-  else if ( zipFilename.isEmpty() )
-  {
-    QgsMessageLog::logMessage( QObject::tr( "Error zip filename is empty" ) );
-    return false;
-  }
-  else if ( !QDir( dir ).exists( dir ) )
-  {
-    QgsMessageLog::logMessage( QObject::tr( "Error output dir does not exist: '%1'" ).arg( dir ) );
-    return false;
-  }
-  else if ( !QFileInfo( dir ).isDir() )
-  {
-    QgsMessageLog::logMessage( QObject::tr( "Error output dir is not a directory: '%1'" ).arg( dir ) );
-    return false;
-  }
-  else if ( !QFileInfo( dir ).isWritable() )
-  {
-    QgsMessageLog::logMessage( QObject::tr( "Error output dir is not writable: '%1'" ).arg( dir ) );
-    return false;
-  }
-
-  int rc = 0;
-  const QByteArray fileNamePtr = zipFilename.toUtf8();
-  struct zip *z = zip_open( fileNamePtr.constData(), checkConsistency ? ZIP_CHECKCONS : 0, &rc );
-
-  if ( rc == ZIP_ER_OK && z )
-  {
-    const long long count = zip_get_num_entries( z, ZIP_FL_UNCHANGED );
-    if ( count != -1 )
-    {
-      struct zip_stat stat;
-
-      for ( int i = 0; i < count; i++ )
-      {
-        zip_stat_index( z, i, 0, &stat );
-        const size_t len = stat.size;
-
-        struct zip_file *file = zip_fopen_index( z, i, 0 );
-        const std::unique_ptr<char[]> buf( new char[len] );
-        if ( zip_fread( file, buf.get(), len ) != -1 )
-        {
-          const QString fileName( stat.name );
-          if ( fileName.endsWith( "/" ) )
-          {
-            continue;
-          }
-
-          const QFileInfo newFile( QDir( dir ), fileName );
-
-          if ( !QString( QDir::cleanPath( newFile.absolutePath() ) + QStringLiteral( "/" ) ).startsWith( QDir( dir ).absolutePath() + QStringLiteral( "/" ) ) )
-          {
-            QgsMessageLog::logMessage( QObject::tr( "Skipped file %1 outside of the directory %2" ).arg( newFile.absoluteFilePath(), QDir( dir ).absolutePath() ) );
-            continue;
-          }
-
-          // Create path for a new file if it does not exist.
-          if ( !newFile.absoluteDir().exists() )
-          {
-            if ( !QDir( dir ).mkpath( newFile.absolutePath() ) )
-              QgsMessageLog::logMessage( QObject::tr( "Failed to create a subdirectory %1/%2" ).arg( dir ).arg( fileName ) );
-          }
-
-          QFile outFile( newFile.absoluteFilePath() );
-          if ( !outFile.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
-          {
-            QgsMessageLog::logMessage( QObject::tr( "Could not write to %1" ).arg( newFile.absoluteFilePath() ) );
-          }
-          else
-          {
-            outFile.write( buf.get(), len );
-          }
-          zip_fclose( file );
-          files.append( newFile.absoluteFilePath() );
-        }
-        else
-        {
-          zip_fclose( file );
-          QgsMessageLog::logMessage( QObject::tr( "Error reading file: '%1'" ).arg( zip_strerror( z ) ) );
-          return false;
-        }
-      }
-    }
-    else
-    {
-      zip_close( z );
-      QgsMessageLog::logMessage( QObject::tr( "Error getting files: '%1'" ).arg( zip_strerror( z ) ) );
-      return false;
-    }
-
-    zip_close( z );
-  }
-  else
-  {
-    QgsMessageLog::logMessage( QObject::tr( "Error opening zip archive: '%1' (Error code: %2)" ).arg( z ? zip_strerror( z ) : zipFilename ).arg( rc ) );
-    return false;
-  }
-
-  return true;
+  const QString error = ProjectArchive::extract( zipFilename, dir, files, checkConsistency );
+  if ( !error.isEmpty() )
+    QgsMessageLog::logMessage( error, QStringLiteral( "QField" ), Qgis::Warning );
+  return error.isEmpty();
 }
 
 bool FileUtils::isDeletable( const QString &filePath )

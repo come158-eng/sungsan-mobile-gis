@@ -19,10 +19,12 @@
  ***************************************************************************/
 
 #include "androidplatformutilities.h"
+#include "androidprojectopenrequests.h"
 #include "androidprojectsource.h"
 #include "androidresourcesource.h"
 #include "androidviewstatus.h"
 #include "appinterface.h"
+#include "sungsansurveybridge.h"
 #include "fileutils.h"
 #include "qfield.h"
 #include "qfield_android.h"
@@ -56,6 +58,8 @@ inline void runOnAndroidMainThread( const std::function<void()> &runnable )
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGlobalStatic>
+#include <QHash>
 #include <QMap>
 #include <QMimeDatabase>
 #include <QQmlApplicationEngine>
@@ -67,6 +71,7 @@ inline void runOnAndroidMainThread( const std::function<void()> &runnable )
 #include <QThread>
 #include <QTimer>
 #include <qgsfileutils.h>
+#include <qgsproject.h>
 
 #include <android/bitmap.h>
 #include <android/log.h>
@@ -384,12 +389,39 @@ void AndroidPlatformUtilities::sendCompressedFolderTo( const QString &path ) con
 {
   if ( mActivity.isValid() )
   {
-    runOnAndroidMainThread( [path] {
+    QString photoSettings;
+    QString projectFile;
+    QgsProject *project = QgsProject::instance();
+    if ( qfield::isSungsanBuild && project && !project->fileName().isEmpty() )
+    {
+      const QFileInfo file( project->fileName() );
+      const QString suffix = file.suffix().toLower();
+      const auto sourceVersion = project->lastSaveVersion();
+      const bool fieldTemplate = project->readEntry( QStringLiteral( "MetaEngiMobileGIS" ), QStringLiteral( "/template" ) ) == QStringLiteral( "field-landstar" );
+      if ( ( suffix == QStringLiteral( "qgz" ) || suffix == QStringLiteral( "qgs" ) ) && file.canonicalPath() == QFileInfo( path ).canonicalFilePath()
+           && !sourceVersion.isNull() && ( fieldTemplate || sourceVersion.majorVersion() < Qgis::version().section( '.', 0, 0 ).toInt() ) )
+      {
+        projectFile = file.canonicalFilePath();
+        photoSettings = SungsanSurveyBridge::returnPhotoSettings( project );
+        if ( fieldTemplate && photoSettings.isEmpty() )
+          photoSettings = QStringLiteral( "<photoExport sourcesOnly=\"1\"/>" );
+      }
+    }
+    runOnAndroidMainThread( [path, projectFile, photoSettings] {
       auto activity = qtAndroidContext();
       if ( activity.isValid() )
       {
         QJniObject pathJni = QJniObject::fromString( path );
-        activity.callMethod<void>( "sendCompressedFolderTo", "(Ljava/lang/String;)V", pathJni.object<jstring>() );
+        if ( photoSettings.isEmpty() )
+        {
+          activity.callMethod<void>( "sendCompressedFolderTo", "(Ljava/lang/String;)V", pathJni.object<jstring>() );
+        }
+        else
+        {
+          const auto fileJni = QJniObject::fromString( projectFile );
+          const auto settingsJni = QJniObject::fromString( photoSettings );
+          activity.callMethod<void>( "sendCompressedFolderTo", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", pathJni.object<jstring>(), fileJni.object<jstring>(), settingsJni.object<jstring>() );
+        }
       }
     } );
   }
@@ -507,12 +539,12 @@ ResourceSource *AndroidPlatformUtilities::getCameraVideo( const QString &prefix,
   return processCameraActivity( prefix, videoFilePath, suffix, true, parent );
 }
 
-void AndroidPlatformUtilities::publishImageToGallery( const QString &imagePath, const QString &displayName ) const
+bool AndroidPlatformUtilities::publishImageToGallery( const QString &imagePath, const QString &displayName ) const
 {
   if ( imagePath.trimmed().isEmpty() || displayName.trimmed().isEmpty() || !mActivity.isValid()
        || !FileUtils::isWithinProjectDirectory( imagePath ) )
   {
-    return;
+    return false;
   }
 
   // Android 10+ lets an app publish its own MediaStore image without a broad
@@ -521,7 +553,7 @@ void AndroidPlatformUtilities::publishImageToGallery( const QString &imagePath, 
   if ( qtAndroidSkdVersion() < 29
        && !checkAndAcquirePermissions( { QStringLiteral( "android.permission.WRITE_EXTERNAL_STORAGE" ) } ) )
   {
-    return;
+    return false;
   }
 
   runOnAndroidMainThread( [imagePath, displayName] {
@@ -534,6 +566,7 @@ void AndroidPlatformUtilities::publishImageToGallery( const QString &imagePath, 
                                  imagePathJni.object<jstring>(), displayNameJni.object<jstring>() );
     }
   } );
+  return true;
 }
 
 ResourceSource *AndroidPlatformUtilities::processGalleryActivity( const QString &prefix, const QString &filePath, const QString &mimeType, QObject *parent )
@@ -854,31 +887,69 @@ void AndroidPlatformUtilities::stopPositioningService() const
                                       qtAndroidContext().object() );
 }
 
+Q_GLOBAL_STATIC( AndroidProjectOpenRequests, projectOpenRequests )
+
+std::function<QString( const QString & )> AndroidPlatformUtilities::mobileProjectPathReader( const QString &projectPath )
+{
+  const QString root = QFileInfo( PlatformUtilities::instance()->applicationDirectory() ).canonicalFilePath();
+  const QFileInfo project( projectPath );
+  const QString dir = project.canonicalPath() + QLatin1Char( '/' );
+  if ( root.isEmpty() || !dir.startsWith( root + QLatin1Char( '/' ) ) )
+    return {};
+
+  QHash<QString, QString> sources;
+  if ( QFileInfo( dir + QStringLiteral( "metaengi_field.gpkg" ) ).isFile() )
+  {
+    const auto path = QJniObject::fromString( project.canonicalFilePath() );
+    const auto pairs = QJniObject::callStaticObjectMethod( APP_PACKAGE_PATH "/FieldPhotoProject", "mobileProjectSources",
+                                                        "(Ljava/lang/String;)[Ljava/lang/String;", path.object<jstring>() );
+    if ( pairs.isValid() )
+    {
+      QJniEnvironment env;
+      const auto array = pairs.object<jobjectArray>();
+      const jsize count = env->GetArrayLength( array );
+      for ( jsize i = 0; i + 1 < count; i += 2 )
+      {
+        const QString oldPath = QJniObject::fromLocalRef( env->GetObjectArrayElement( array, i ) ).toString();
+        const QString bundled = QJniObject::fromLocalRef( env->GetObjectArrayElement( array, i + 1 ) ).toString();
+        sources.insert( oldPath, bundled );
+      }
+    }
+  }
+  return [sources,dir]( const QString &uri ) {
+    const auto split = uri.indexOf( QLatin1Char( '|' ) );
+    const QString path = uri.left( split );
+    QString restored = sources.value( path );
+    if ( restored.isEmpty() && path.startsWith( QStringLiteral( "localized:" ) ) )
+    {
+      const QString absolute = QLatin1Char( '/' ) + path.mid( 10 );
+      if ( absolute.startsWith( dir ) )
+      {
+        const QFileInfo file( absolute );
+        const QString canonical = file.canonicalFilePath();
+        if ( file.isFile() && canonical.startsWith( dir ) )
+          restored = canonical;
+      }
+    }
+    return restored.isEmpty() ? uri : restored + ( split < 0 ? QString() : uri.mid( split ) );
+  };
+}
+
+void AndroidPlatformUtilities::startProjectOpenRequests( AppInterface *iface )
+{
+  QObject::connect( iface, &AppInterface::loadProjectEnded, iface, []() { projectOpenRequests()->finished(); } );
+  projectOpenRequests()->start( iface, [iface]( const QString &path ) { return iface->loadFile( path ); } );
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 // QFieldActivity class functions
-JNIEXPORT void JNICALL JNI_FUNCTION_NAME( APP_PACKAGE_JNI_NAME, QFieldActivity, openProject )( JNIEnv *env, jobject obj, jstring path )
+JNIEXPORT void JNICALL JNI_FUNCTION_NAME( APP_PACKAGE_JNI_NAME, QFieldActivity, openProject )( JNIEnv *, jobject, jstring path )
 {
-  AppInterface *iface = AppInterface::instance();
-  if ( iface )
-  {
-    const char *pathStr = env->GetStringUTFChars( path, NULL );
-    const QString projectPath = QString::fromUtf8( pathStr );
-    env->ReleaseStringUTFChars( path, pathStr );
-
-    const auto loadProject = [iface, projectPath]() { iface->loadFile( projectPath ); };
-    if ( QThread::currentThread() == iface->thread() )
-    {
-      loadProject();
-    }
-    else if ( !QMetaObject::invokeMethod( iface, loadProject, Qt::BlockingQueuedConnection ) )
-    {
-      qCritical() << "Could not marshal Android project opening to the Qt thread";
-    }
-  }
-  return;
+  if ( path )
+    projectOpenRequests()->enqueue( QJniObject( path ).toString() );
 }
 
 JNIEXPORT jboolean JNICALL JNI_FUNCTION_NAME( APP_PACKAGE_JNI_NAME, QFieldActivity, clearProject )( JNIEnv *env, jobject obj )

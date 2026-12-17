@@ -42,6 +42,11 @@
 #endif
 #include "appexpressioncontextscopesgenerator.h"
 #include "appinterface.h"
+#ifdef Q_OS_ANDROID
+#include "platforms/android/androidplatformutilities.h"
+#include <QScopeGuard>
+#include <qgspathresolver.h>
+#endif
 #include "attributeformmodel.h"
 #include "audioanalyzer.h"
 #include "audiorecorder.h"
@@ -744,28 +749,14 @@ void QgisMobileapp::onAfterFirstRendering()
     {
       PlatformUtilities::instance()->loadQgsProject();
     }
-    else
-    {
-      if ( QSettings().value( "/QField/loadProjectOnLaunch", true ).toBool() )
-      {
-        QSettings settings;
-        const QString defaultProject = settings.value( QStringLiteral( "QField/defaultProject" ), QString() ).toString();
-        if ( !defaultProject.isEmpty() && QFileInfo::exists( defaultProject ) )
-        {
-          loadProjectFile( defaultProject );
-        }
-        else
-        {
-          const QString lastProjectFilePath = settings.value( QStringLiteral( "QField/lastProjectFilePath" ), QString() ).toString();
-          if ( !lastProjectFilePath.isEmpty() && QFileInfo::exists( lastProjectFilePath ) )
-          {
-            loadProjectFile( lastProjectFilePath );
-          }
-        }
-      }
-    }
+    // Sungsan safety: ordinary launches always start at Home. Never replay a
+    // default/last project after a provider hangs or the process is killed.
+    // Explicit Android file-open actions above are still honored.
     rootObjects().first()->setProperty( "sceneLoaded", true );
     mFirstRenderingFlag = false;
+#ifdef Q_OS_ANDROID
+    AndroidPlatformUtilities::startProjectOpenRequests( mIface );
+#endif
   }
 }
 
@@ -796,6 +787,11 @@ bool QgisMobileapp::loadProjectFile( const QString &path, const QString &name )
   if ( suffix == QStringLiteral( "zip" ) )
   {
     const QStringList entries = QgsZipUtils::files( path );
+    if ( entries.isEmpty() )
+    {
+      QgsMessageLog::logMessage( tr( "The ZIP file is empty or unreadable." ), QStringLiteral( "QField" ), Qgis::Warning );
+      return false;
+    }
     QStringList projects;
     for ( const QString &entry : entries )
     {
@@ -853,7 +849,10 @@ bool QgisMobileapp::loadProjectFile( const QString &path, const QString &name )
 void QgisMobileapp::reloadProjectFile()
 {
   if ( mProjectFilePath.isEmpty() )
+  {
     QgsMessageLog::logMessage( tr( "No project file currently opened" ), QStringLiteral( "QField" ), Qgis::Warning );
+    return;
+  }
 
   emit loadProjectTriggered( mProjectFilePath, mProjectFileName );
 }
@@ -872,8 +871,6 @@ void QgisMobileapp::readProjectFile()
     emit loadProjectEnded( QString(), QString() );
     return;
   }
-
-  QSettings().setValue( QStringLiteral( "QField/lastProjectFilePath" ), mProjectFilePath );
 
   const QString suffix = fi.suffix().toLower();
 
@@ -909,6 +906,14 @@ void QgisMobileapp::readProjectFile()
   if ( SUPPORTED_PROJECT_EXTENSIONS.contains( suffix ) )
   {
     projectLoadAttempted = true;
+#ifdef Q_OS_ANDROID
+    const auto reader = AndroidPlatformUtilities::mobileProjectPathReader( mProjectFilePath );
+    const QString preprocessor = reader ? QgsPathResolver::setPathPreprocessor( reader ) : QString();
+    const auto removePreprocessor = qScopeGuard( [&preprocessor] {
+      if ( !preprocessor.isEmpty() )
+        QgsPathResolver::removePathPreprocessor( preprocessor );
+    } );
+#endif
     projectLoaded = mProject->read( mProjectFilePath, Qgis::ProjectReadFlag::DontLoadProjectStyles | Qgis::ProjectReadFlag::DontLoad3DViews );
   }
   else if ( suffix == QStringLiteral( "gpkg" ) )
@@ -1304,6 +1309,17 @@ void QgisMobileapp::readProjectFile()
   }
 
   ProjectInfo::restoreSettings( mProjectFilePath, mProject, mMapCanvas, mFlatLayerTree );
+  if ( qfield::isSungsanBuild && projectLoaded )
+  {
+    // The active layer and digitizing mode may be restored before the QML timer
+    // fires. Rehydrate the desktop project's photo mapping before returning to it.
+    SungsanSurveyBridge bridge;
+    for ( QgsVectorLayer *layer : mProject->layers<QgsVectorLayer *>() )
+      if ( SungsanSurveyBridge::isDefaultFieldLayer( mProject, layer ) )
+        bridge.prepareFieldSurveyLayer( mProject, layer );
+  }
+  // Keep history only after reading finishes; it is not an autoload target.
+  QSettings().setValue( QStringLiteral( "QField/lastProjectFilePath" ), mProjectFilePath );
   emit loadProjectEnded( mProjectFilePath, mProjectFileName );
   mTrackingModel->createProjectTrackers( mProject );
 

@@ -30,7 +30,10 @@ checks = {
     "Meta package gates public photos": 'SUNGSAN_PACKAGE_ID = "kr.co.metaengi.mobilegis"' in activity and "!SUNGSAN_PACKAGE_ID.equals(getPackageName())" in activity,
     "Meta-only scoped and legacy albums": '"/메타이엔지 GIS/"' in activity and 'new File(pictures, "메타이엔지 GIS")' in activity,
     "no Sungsan public album or temp filenames": "성산 GIS" not in activity and '".sungsan_' not in activity,
-    "gallery copy respects owner package": "MediaStore.Images.Media.OWNER_PACKAGE_NAME" in activity,
+    "gallery inserts a fresh item without replacing previous photos": all(
+        x in activity for x in ["newImage = resolver.insert(collection, values)", "resolver.update(newImage,",
+                                "rows.moveToFirst()", 'album += "촬영-"', "resolver.delete(newImage,"])
+        and "resolver.delete(collection," not in activity and "resolver.update(collection," not in activity,
     "board precedes gallery copy": photos.index("FileUtils.addImageNameBoard(finalPhotoPath, finalPhotoName)") < photos.index("platformUtilities.publishImageToGallery(finalPhotoPath, finalPhotoName)"),
     "atomic board with image writer and orientation": all(s in utils for s in (
         "#include <QImageWriter>", "reader.setAutoTransform( true )", "QSaveFile saveFile( imagePath )", "Exif.Image.Orientation", "result.fill( Qt::white )")),

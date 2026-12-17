@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOME = (ROOT / "src/qml/sungsan/SungsanHomeScreen.qml").read_text(encoding="utf-8")
 APP = (ROOT / "src/qml/qgismobileapp.qml").read_text(encoding="utf-8")
 UTILS = (ROOT / "src/core/utils/projectutils.cpp").read_text(encoding="utf-8")
+SURVEY = (ROOT / "src/core/sungsansurveybridge.cpp").read_text(encoding="utf-8")
 HEADER = (ROOT / "src/core/utils/projectutils.h").read_text(encoding="utf-8")
 ANDROID_ACTIVITY = (
     ROOT / "platform/android/src/ch/opengis/qfield/QFieldActivity.java"
@@ -66,6 +67,13 @@ parent_fields = (
     "memo",
     "color",
     "created_at",
+    "gps_accuracy_m",
+    "landstar_id",
+    "landstar_code",
+    "northing",
+    "easting",
+    "elevation",
+    "fix_status",
     "surveyed_at",
     "source_device",
     "photo_near",
@@ -81,7 +89,7 @@ check("field object marker", "kr.co.metaengi.mobilegis/fieldObjects" in UTILS)
 check("LandStar target marker", "kr.co.metaengi.mobilegis/landstarImportTarget" in UTILS)
 check(
     "only technical parent fields hidden",
-    'const QStringList hiddenObjectFields = { QStringLiteral( "fid" ), QStringLiteral( "object_id" ) }'
+    'const QStringList hiddenObjectFields = { QStringLiteral( "fid" ), QStringLiteral( "object_id" ) };'
     in UTILS,
 )
 check("external resource editor", 'QgsEditorWidgetSetup( QStringLiteral( "ExternalResource" )' in UTILS)
@@ -103,7 +111,11 @@ check(
         )
     ),
 )
-check("photo section follows object name", UTILS.index('QStringLiteral( "name" ), nameFieldIndex') < UTILS.index('QStringLiteral( "현장사진" )'))
+check("generated project uses the same name, four photos and memo form on creation and reopen",
+      "setDefaultFieldForm( sungsanFieldObjectsLayer, fixedPhotoFields )" in UTILS
+      and SURVEY.index('QStringList basicFields{ QStringLiteral( "name" ) }')
+          < SURVEY.index("basicFields.append( photoFields )")
+          < SURVEY.index('basicFields.append( QStringLiteral( "memo" ) )'))
 check("no plus-button photo relation", "현장 사진 · 근경/원경/기타/추가" not in UTILS)
 check("layer photo directory created", 'mkpath( QStringLiteral( "images/메타이엔지_현장객체" ) )' in UTILS)
 check("legacy photo directories removed", all(path not in UTILS for path in (
@@ -184,4 +196,4 @@ if failed:
     print(f"{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
     sys.exit(1)
 
-print(f"PASS: {len(CHECKS)}/{len(CHECKS)} Meta Engineering field-project checks")
+print(f"PASS: {len(CHECKS)}/{len(CHECKS)} Sungsan field-project checks")

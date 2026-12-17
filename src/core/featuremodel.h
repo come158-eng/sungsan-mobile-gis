@@ -219,7 +219,7 @@ class FeatureModel : public QAbstractListModel
      */
     Q_INVOKABLE void resetAttributes( bool partialReset = false );
 
-    //! Called only when a new field object's digitized geometry is confirmed.
+    //! Set capture time on a newly confirmed field geometry; existing features are never restamped.
     Q_INVOKABLE void stampFieldSurveyTime();
 
     Q_INVOKABLE void resetFeature();
@@ -333,7 +333,7 @@ class FeatureModel : public QAbstractListModel
     QgsFeatureIds applyVertexModelTopography();
     void applyGeometryTopography( const QgsGeometry &geometry );
 
-    bool commit( bool stopEditing = true );
+    bool finishFormEdit( bool applied, bool flushBuffer, bool wasEditing, int undoIndex );
     bool startEditing();
     bool isEditing() const;
 

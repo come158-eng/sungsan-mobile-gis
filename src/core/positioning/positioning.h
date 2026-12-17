@@ -24,7 +24,6 @@
 
 #include <QObject>
 #include <QRemoteObjectDynamicReplica>
-#include <QRemoteObjectHost>
 #include <QRemoteObjectNode>
 #include <qgscoordinatereferencesystem.h>
 #include <qgscoordinatetransformcontext.h>
@@ -368,6 +367,7 @@ class Positioning : public QObject
     void loggingChanged();
     void loggingPathChanged();
     void positionInformationChanged();
+    void receiverSampleReceived();
 
     // Signals from positioning source properties forwarded onwards but not cached
     void deviceLastErrorChanged();
@@ -413,13 +413,15 @@ class Positioning : public QObject
 
   private:
     void setupSource();
+    void clearSource();
+    void connectSource( QObject *source );
     bool isSourceAvailable() const;
 
     void processProjectedPosition();
     double adjustOrientation( double orientation ) const;
 
     PositioningSource *mPositioningSource = nullptr;
-    QRemoteObjectHost mHost;
+    QObject *mSourceEndpoint = nullptr;
 
     std::unique_ptr<QRemoteObjectNode> mNode;
     QSharedPointer<QRemoteObjectDynamicReplica> mPositioningSourceReplica; //skip-keyword-check
@@ -436,6 +438,7 @@ class Positioning : public QObject
 
     bool mInternalPermissionChecked = false;
     bool mBluetoothPermissionChecked = false;
+    quint64 mPermissionRequestGeneration = 0;
 
     bool mServiceMode = false;
     bool mBackgroundMode = false;
